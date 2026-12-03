@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import io from 'socket.io-client';
 import axios from 'axios';
-import { FaCheck, FaClock, FaRedo, FaUser, FaInfoCircle } from 'react-icons/fa';
+import { FaCheck, FaClock, FaRedo, FaUser } from 'react-icons/fa';
 
 const socket = io('http://localhost:5000');
 

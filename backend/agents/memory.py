@@ -1,173 +1,180 @@
+"""Persistent semantic memory for DineSmartAI.
 
-import os
-import json
-import uuid
-from datetime import datetime
-import threading
+The memory layer is deliberately best-effort: restaurant operation must not fail
+just because an embedding provider is unavailable.
+"""
+from __future__ import annotations
+import json, logging, os, tempfile, threading, time
+from collections import OrderedDict
+from datetime import datetime, timezone
+import numpy as np
 from dotenv import load_dotenv
-import math
-
-# Load env vars
 load_dotenv()
 
-# Check for Google GenAI
+log = logging.getLogger("DineSmartAI.Memory")
 try:
-    import google.generativeai as genai
-    GOOGLE_SDK_AVAILABLE = True
-except ImportError:
-    GOOGLE_SDK_AVAILABLE = False
-    print("Warning: google.generativeai not found. Semantic search disabled.")
+    from google import genai
+    from google.genai import types
+except Exception:
+    genai = None; types = None
+try:
+    from key_manager import KeyManager
+except Exception:
+    class KeyManager:  # minimal no-op stub when key_manager.py is unavailable
+        _instance = None
+        _lock = __import__("threading").Lock()
 
-# Simple Vector Logic
-def cosine_similarity(v1, v2):
-    "Compute cosine similarity between two vectors."
-    dot_product = sum(a*b for a, b in zip(v1, v2))
-    magnitude1 = math.sqrt(sum(a*a for a in v1))
-    magnitude2 = math.sqrt(sum(b*b for b in v2))
-    if magnitude1 == 0 or magnitude2 == 0:
-        return 0.0
-    return dot_product / (magnitude1 * magnitude2)
-
-from key_manager import KeyManager
-
-class SimpleVectorMemory:
-    def __init__(self, persist_path="brain_data.json"):
-        self.persist_path = os.path.join(os.path.dirname(__file__), "..", persist_path) # Save in backend root
-        self.knowledge = [] # List of {"id":, "text":, "meta":, "embedding":}
-        self.key_manager = KeyManager()
-        self._configure_genai()
-        self.load()
-
-    def _configure_genai(self):
-        api_key = self.key_manager.get_current_key()
-        if api_key and GOOGLE_SDK_AVAILABLE:
-            genai.configure(api_key=api_key)
-
-    def load(self):
-        if os.path.exists(self.persist_path):
-            try:
-                with open(self.persist_path, 'r', encoding='utf-8') as f:
-                    self.knowledge = json.load(f)
-                print(f"--- [SimpleMemory] Loaded {len(self.knowledge)} items from {self.persist_path} ---")
-            except Exception as e:
-                print(f"Error loading memory: {e}")
-
-    def save(self):
-        try:
-            with open(self.persist_path, 'w', encoding='utf-8') as f:
-                json.dump(self.knowledge, f)
-        except Exception as e:
-            print(f"Error saving memory: {e}")
-
-    def embed_text(self, text, retry_count=0):
-        if not GOOGLE_SDK_AVAILABLE or not self.key_manager.get_current_key():
-            return [0.0] * 768
-        try:
-            result = genai.embed_content(
-                model="models/text-embedding-004",
-                content=text,
-                task_type="retrieval_document",
-                title="Memory"
-            )
-            return result['embedding']
-        except Exception as e:
-            print(f"Embedding error: {e}")
-            # Check for quota or auth errors to rotate
-            error_msg = str(e).lower()
-            if ("quota" in error_msg or "429" in error_msg or "api_key" in error_msg or "401" in error_msg) and retry_count < len(self.key_manager.get_all_keys()):
-                print(f"--- [SimpleMemory] Quota/Auth issue detected. Rotating key and retrying ({retry_count+1})... ---")
-                if self.key_manager.rotate_key():
-                    self._configure_genai()
-                    return self.embed_text(text, retry_count + 1)
-            
-            return [0.0] * 768
-
-    def add(self, text, metadata=None):
-        embedding = self.embed_text(text)
-        entry = {
-            "id": str(uuid.uuid4()),
-            "text": text,
-            "meta": metadata or {},
-            "embedding": embedding,
-            "timestamp": datetime.utcnow().isoformat()
-        }
-        self.knowledge.append(entry)
-        self.save()
-        return True
-
-    def query(self, query_text, n_results=3):
-        query_embedding = self.embed_text(query_text)
-        if not query_embedding:
-            return []
-
-        # Calculate scores
-        scored_items = []
-        for item in self.knowledge:
-            score = cosine_similarity(query_embedding, item['embedding'])
-            scored_items.append((score, item))
-
-        # Sort and return top N
-        scored_items.sort(key=lambda x: x[0], reverse=True)
-        top_items = scored_items[:n_results]
-        
-        # Format like Chroma results for compatibility
-        results = []
-        for score, item in top_items:
-            results.append({
-                "content": item['text'],
-                "meta": item['meta'],
-                "score": score
-            })
-        return results
-    
-    def count(self):
-        return len(self.knowledge)
-
-class AgentMemory:
-    _instance = None
-    _lock = threading.Lock()
-
-    def __new__(cls):
-        if cls._instance is None:
+        def __new__(cls):
             with cls._lock:
                 if cls._instance is None:
-                    cls._instance = super(AgentMemory, cls).__new__(cls)
-                    cls._instance._initialize()
-        return cls._instance
+                    cls._instance = super().__new__(cls)
+                    cls._instance._keys = [k.strip() for k in os.environ.get("GEMINI_API_KEYS", "").split(",") if k.strip()] or ([os.environ.get("GEMINI_API_KEY")] if os.environ.get("GEMINI_API_KEY") else [])
+                    cls._instance._idx = 0
+            return cls._instance
 
-    def _initialize(self):
-        self.dataspace_log = []
-        self.max_log_size = 50
-        
-        # Use Simple Memory
-        self.simple_memory = SimpleVectorMemory()
-        print("--- [AgentMemory] Initialized with SimpleVectorMemory fallback ---")
+        def get_current_key(self): return self._keys[self._idx] if self._keys else None
+        def rotate_key(self): return False
+        def iter_keys(self):
+            for i, k in enumerate(self._keys):
+                self._idx = i
+                yield k
+        def mark_success(self, key):
+            try: self._idx = self._keys.index(key)
+            except ValueError: pass
+        def key_count(self): return len(self._keys)
 
-    def log_thought(self, agent_name, step_type, content, related_data=None):
-        entry = {
-            "id": str(uuid.uuid4()),
-            "timestamp": datetime.utcnow().isoformat(),
-            "agent": agent_name,
-            "type": step_type,
-            "content": content,
-            "data": related_data or {}
-        }
-        self.dataspace_log.insert(0, entry)
-        if len(self.dataspace_log) > self.max_log_size:
-            self.dataspace_log.pop()
-        return entry
 
-    def add_knowledge(self, text, metadata=None):
-        return self.simple_memory.add(text, metadata)
+def _cosine(query, matrix):
+    q=np.asarray(query,dtype=float); m=np.asarray(matrix,dtype=float)
+    if m.ndim != 2 or not len(m): return np.array([])
+    qn=np.linalg.norm(q); mn=np.linalg.norm(m,axis=1)
+    denom=qn*mn; dots=m@q
+    return np.divide(dots,denom,out=np.zeros_like(dots,dtype=float),where=denom>0)
 
-    def get_knowledge_count(self):
-        return self.simple_memory.count()
 
-    def query_knowledge(self, query_text, n_results=3):
-        return self.simple_memory.query(query_text, n_results)
+class SimpleVectorMemory:
+    def __init__(self, persist_path=None, max_cache=100):
+        base=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.persist_path=persist_path or os.path.join(base,"brain_data.json")
+        self._lock=threading.RLock(); self._cache=OrderedDict(); self._max_cache=max_cache
+        self.knowledge=[]; self._client=None; self._configure_genai(); self.load()
 
-    def get_dataspace_stream(self, limit=10):
-        return self.dataspace_log[:limit]
+    def _configure_genai(self):
+        key=KeyManager().get_current_key() if KeyManager else None
+        if genai and key:
+            try: self._client=genai.Client(api_key=key)
+            except Exception as exc: log.warning("Embedding client unavailable: %s",exc)
 
+    def load(self):
+        with self._lock:
+            try:
+                with open(self.persist_path,"r",encoding="utf-8") as f: data=json.load(f)
+                self.knowledge=data if isinstance(data,list) else []
+            except FileNotFoundError: self.knowledge=[]
+            except Exception as exc: log.warning("Memory load failed: %s",exc); self.knowledge=[]
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.persist_path),exist_ok=True)
+        directory=os.path.dirname(self.persist_path) or "."
+        fd,tmp=tempfile.mkstemp(prefix=".brain_",suffix=".json",dir=directory)
+        try:
+            with os.fdopen(fd,"w",encoding="utf-8") as f: json.dump(self.knowledge,f,ensure_ascii=False)
+            os.replace(tmp,self.persist_path)
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+
+    def embed_text(self, text, task_type="RETRIEVAL_DOCUMENT"):
+        if not self._client:
+            return None
+        model = os.environ.get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-2")
+        km = KeyManager()
+        last_exc = None
+        for key in km.iter_keys():
+            try:
+                # Reconfigure client with the current key before each attempt
+                if genai:
+                    try:
+                        self._client = genai.Client(api_key=key)
+                    except Exception as cfg_exc:
+                        log.warning("Embedding client reconfigure failed: %s", cfg_exc)
+                        continue
+                cfg = None
+                if types:
+                    try:
+                        cfg = types.EmbedContentConfig(task_type=task_type)
+                    except Exception:
+                        cfg = None
+                kwargs = {"model": model, "contents": text}
+                if cfg is not None:
+                    kwargs["config"] = cfg
+                response = self._client.models.embed_content(**kwargs)
+                emb = getattr(response, "embeddings", None) or []
+                if not emb:
+                    return None
+                values = getattr(emb[0], "values", None)
+                km.mark_success(key)
+                return list(values) if values is not None else None
+            except Exception as exc:
+                err = str(exc).lower()
+                if any(t in err for t in ("429", "quota", "resource_exhausted", "rate")):
+                    log.warning("Embedding: key quota hit, trying next. (%s)", exc)
+                    last_exc = exc
+                    continue
+                log.warning("Embedding failed: %s", exc)
+                return None
+        log.warning("Embedding: all keys exhausted. Last error: %s", last_exc)
+        return None
+
+    def add(self,text,meta=None):
+        text=str(text or "").strip()
+        if not text: return None
+        embedding=self.embed_text(text,"RETRIEVAL_DOCUMENT")
+        entry={"id":f"mem-{int(time.time()*1000)}-{len(self.knowledge)}","text":text,"meta":meta or {},"embedding":embedding,"timestamp":datetime.now(timezone.utc).isoformat()}
+        with self._lock:
+            self.knowledge.append(entry); self._cache.clear(); self.save()
+        return entry["id"]
+
+    def query(self,query,n_results=5):
+        query=str(query or "").strip()
+        if not query: return []
+        key=(query,int(n_results))
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key); return self._cache[key]
+            q=self.embed_text(query,"RETRIEVAL_QUERY")
+            if q is None: return []
+            valid=[x for x in self.knowledge if x.get("embedding")]
+            if not valid: return []
+            scores=_cosine(q,[x["embedding"] for x in valid])
+            order=np.argsort(scores)[::-1][:max(1,int(n_results))]
+            result=[{"content":valid[i]["text"],"meta":valid[i].get("meta",{}),"score":float(scores[i])} for i in order if scores[i]>0]
+            self._cache[key]=result
+            while len(self._cache)>self._max_cache: self._cache.popitem(last=False)
+            return result
+
+    def count(self): return len(self.knowledge)
+
+
+class AgentMemory:
+    _instance=None; _instance_lock=threading.Lock()
+    def __new__(cls):
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance=super().__new__(cls)
+                cls._instance._initialized=False
+            return cls._instance
+    def __init__(self):
+        if getattr(self,"_initialized",False): return
+        self._initialized=True; self._lock=threading.RLock(); self.dataspace_log=[]
+        self.simple_memory=SimpleVectorMemory()
+    def log_thought(self,agent,thought):
+        with self._lock:
+            self.dataspace_log.append({"timestamp":datetime.now(timezone.utc).isoformat(),"agent":agent,"thought":str(thought)})
+            self.dataspace_log=self.dataspace_log[-50:]
+    def add_knowledge(self,text,meta=None): return self.simple_memory.add(text,meta)
+    def get_knowledge_count(self): return self.simple_memory.count()
+    def query_knowledge(self,query,n_results=5): return self.simple_memory.query(query,n_results)
+    def get_dataspace_stream(self):
+        with self._lock: return list(self.dataspace_log)
     def clear_short_term(self):
-        self.dataspace_log = []
+        with self._lock: self.dataspace_log.clear()

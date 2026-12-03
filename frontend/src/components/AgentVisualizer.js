@@ -3,8 +3,9 @@ import io from 'socket.io-client';
 import { motion, AnimatePresence } from 'framer-motion';
 import './AgentVisualizer.css';
 
-// Connect to the backend
-const socket = io('http://localhost:5000');
+// Connect using a relative path so the proxy config in package.json handles routing.
+// This works in both development (CRA proxy) and production (same-origin deployment).
+const socket = io('/', { path: '/socket.io' });
 
 const AgentVisualizer = ({ compact = false }) => {
     const [agents, setAgents] = useState({
@@ -20,7 +21,6 @@ const AgentVisualizer = ({ compact = false }) => {
 
     const [activeConnection, setActiveConnection] = useState(null);
     const [dataspaceLog, setDataspaceLog] = useState([]);
-    const logEndRef = useRef(null);
 
     // Socket.IO for status
     useEffect(() => {
@@ -52,7 +52,7 @@ const AgentVisualizer = ({ compact = false }) => {
         // Initial fetch to populate history (optional, or just start empty)
         const fetchHistory = async () => {
             try {
-                const res = await fetch('http://localhost:5000/api/dataspace');
+                const res = await fetch('/api/dataspace');
                 if (res.ok) {
                     const data = await res.json();
                     setDataspaceLog(data);

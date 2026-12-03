@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { Link, useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
-import { FaShoppingCart, FaTrash, FaPlus, FaMinus, FaArrowRight } from 'react-icons/fa';
+import { FaShoppingCart, FaTrash, FaArrowRight } from 'react-icons/fa';
 
 function CartPage() {
     const { cart, refreshCart, isLoading } = useCart();

@@ -3,6 +3,9 @@ import { Routes, Route, Navigate } from 'react-router-dom';
 import { useAuth } from './context/AuthContext';
 import { CartProvider } from './context/CartContext';
 import './App.css';
+import { ThemeProvider } from './context/ThemeContext';
+import { DesignSystemProvider } from './context/DesignSystemContext';
+import ThemeToggle from './components/ThemeToggle';
 
 // Components
 import Navbar from './components/Navbar';
@@ -16,6 +19,7 @@ import SignupPage from './pages/SignupPage';
 import ProfilePage from './pages/ProfilePage';
 import OrderHistoryPage from './pages/OrderHistoryPage';
 import AdminDashboard from './pages/AdminDashboard';
+import AdminAnalytics from './pages/AdminAnalytics';
 import AdminInbox from './pages/AdminInbox';
 import UserInboxPage from './pages/UserInboxPage';
 import AdminPage from './pages/AdminPage';
@@ -40,8 +44,11 @@ function App() {
   const { currentUser, logout } = useAuth();
 
   return (
-    <CartProvider>
+    <ThemeProvider>
+    <DesignSystemProvider>
+      <CartProvider>
       <div className="App">
+          <ThemeToggle />
         <Navbar currentUser={currentUser} onLogout={logout} />
 
         <Routes>
@@ -130,6 +137,22 @@ function App() {
             }
           />
           <Route
+            path="/admin-analytics"
+            element={
+              <AdminRoute>
+                <AdminAnalytics />
+              </AdminRoute>
+            }
+          />
+          <Route
+            path="/admin/analytics"
+            element={
+              <AdminRoute>
+                <AdminAnalytics />
+              </AdminRoute>
+            }
+          />
+          <Route
             path="/admin-inbox"
             element={
               <AdminRoute>
@@ -150,6 +173,8 @@ function App() {
         <ChatWidget />
       </div>
     </CartProvider>
+    </DesignSystemProvider>
+    </ThemeProvider>
   );
 }
 

@@ -1,8 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { FaArrowRight, FaUtensils, FaStar, FaLeaf, FaWineGlass, FaMicrophone } from 'react-icons/fa';
+import { FaStar, FaLeaf, FaWineGlass, FaComments } from 'react-icons/fa';
 import AgentVisualizer from '../components/AgentVisualizer';
-
 import { useAuth } from '../context/AuthContext';
 
 function HomePage() {
@@ -76,7 +75,7 @@ function HomePage() {
                 transform: `translate(${mousePosition.x}px, ${mousePosition.y}px)`
               }}
             >
-              DINESMART<span className="brand-ai">AI</span>
+              FEAST<span className="brand-ai">Mind</span>
             </h1>
 
             <p className="hero-subtitle">
@@ -168,7 +167,7 @@ function HomePage() {
             <p>Our Nutritionist Agent analyzes every ingredient to match your exact health requirements and allergy profile.</p>
           </div>
           <div className="feature-card">
-            <FaMicrophone className="feature-card-icon" />
+            <FaComments className="feature-card-icon" />
             <h3>Natural Dialogue</h3>
             <p>Converse naturally with our AI to place orders, book tables, ask for pairings, or get cooking tips.</p>
           </div>

@@ -1,11 +1,58 @@
 import re
 import os
+import logging
 from difflib import get_close_matches
 from flask_login import current_user
 from modals import get_db, MenuItem, CartItem, Order, OrderItem, InboxMessage, Rating, Reservation, User, TableInventory
 from key_manager import KeyManager
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import SystemMessage, HumanMessage
+
+logger = logging.getLogger(__name__)
+
+# socketio is injected by app.py at startup via set_socketio() to avoid a circular import.
+_socketio = None
+
+
+def set_socketio(sio):
+    """Called once from app.py after the socketio instance is created."""
+    global _socketio
+    _socketio = sio
+
+
+def _invoke_gemini(system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
+    """
+    Call Gemini, automatically cycling through all available API keys on
+    rate-limit / quota errors (429 / resource_exhausted).  Raises only when
+    every key in the pool has been tried and all failed.
+    """
+    km = KeyManager()
+    messages = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+    model_name = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+
+    last_exc: Exception | None = None
+    for key in km.iter_keys():
+        try:
+            llm = ChatGoogleGenerativeAI(
+                model=model_name,
+                google_api_key=key,
+                temperature=temperature,
+            )
+            response = llm.invoke(messages)
+            km.mark_success(key)          # remember the key that worked
+            return response.content.strip()
+        except Exception as e:
+            err = str(e).lower()
+            if any(t in err for t in ("429", "quota", "resource_exhausted", "rate")):
+                logger.warning("_invoke_gemini: key index %d hit quota, trying next. (%s)", km._current_index, e)
+                last_exc = e
+                continue   # try next key
+            raise          # non-quota error — surface immediately
+
+    raise RuntimeError(
+        f"All {km.key_count()} Gemini API key(s) exhausted. Last error: {last_exc}"
+    )
+
 
 
 def send_inbox_message(user_id, subject, message):
@@ -15,11 +62,13 @@ def send_inbox_message(user_id, subject, message):
 
 def notify_admin_about_order(order):
     """Notify admins about a new order via Socket.IO."""
-    try:
-        from app import socketio
-        socketio.emit('new_order', order.to_dict(), room='admins_room')
-    except Exception as e:
-        print(f"Failed to emit new_order: {e}")
+    if _socketio is not None:
+        try:
+            _socketio.emit('new_order', order.to_dict(), room='admins_room')
+        except Exception as e:
+            logger.warning("Failed to emit new_order: %s", e)
+    else:
+        logger.warning("notify_admin_about_order: socketio not initialised yet.")
 
 
 def get_full_menu() -> str:
@@ -28,7 +77,7 @@ def get_full_menu() -> str:
     if not items:
         return "The menu is currently empty."
     return "Here is our menu:\n" + "\n".join(
-        [f"- {item.name} (${item.price:.2f}): {item.description} ({item.diet}, {item.calories} cal)" for item in items]
+        [f"- {item.name} (₹{item.price:.2f}): {item.description} ({item.diet}, {item.calories} cal)" for item in items]
     )
 
 
@@ -49,7 +98,7 @@ def search_menu(query: str) -> str:
                 if item and item.id not in [i.id for i in semantic_matches]:
                     semantic_matches.append(item)
     except Exception as e:
-        print(f"Semantic search failed: {e}")
+        logger.warning("Semantic search failed: %s", e)
 
     # 2. Keyword Search
     all_items = MenuItem.get_all()
@@ -94,7 +143,7 @@ def search_menu(query: str) -> str:
         return f"I couldn't find any items matching '{query}' on our menu."
 
     return "\n".join([
-        f"- {item.name} (${item.price:.2f}): {item.description}. Ingredients: {item.ingredients}. Diet: {item.diet}. Category: {item.category}"
+        f"- {item.name} (₹{item.price:.2f}): {item.description}. Ingredients: {item.ingredients}. Diet: {item.diet}. Category: {item.category}"
         for item in all_results
     ])
 
@@ -118,6 +167,8 @@ def get_nutritional_info(item_name: str) -> str:
 
 def add_to_cart(item_name: str, quantity: int = 1, confirm_allergy: bool = False) -> str:
     """Adds an item to the user's cart."""
+    if int(quantity) < 1 or int(quantity) > 100:
+        return "❌ Quantity must be between 1 and 100."
     item_name = item_name.lower().strip()
     all_items = {i.name.lower(): i for i in MenuItem.get_all()}
     matches = get_close_matches(item_name, all_items.keys(), n=1, cutoff=0.6)
@@ -126,15 +177,26 @@ def add_to_cart(item_name: str, quantity: int = 1, confirm_allergy: bool = False
 
     real_item = all_items[matches[0]]
 
-    # Allergy Check
-    if current_user.allergies and not confirm_allergy:
-        user_allergies = [a.strip().lower() for a in current_user.allergies.split(",")]
-        item_ingredients = (real_item.ingredients or "").lower()
-        detected_allergens = [allergen for allergen in user_allergies if allergen in item_ingredients]
-        if detected_allergens:
-            return f"WARNING: I cannot add {real_item.name} to your cart because it contains {', '.join(detected_allergens)}, which matches your allergy profile. Please confirm if you really want this."
+    # Allergy Check — read from user_profiles (the live source of truth) to avoid
+    # the stale User.allergies field that never gets updated after registration.
+    if not confirm_allergy:
+        from db_helpers import _get_user_profile
+        profile = _get_user_profile(current_user.id)
+        allergies_str = profile.get("allergies", "") or current_user.allergies or ""
+        if allergies_str:
+            user_allergies = [a.strip().lower() for a in allergies_str.split(",") if a.strip()]
+            item_ingredients = (real_item.ingredients or "").lower()
+            detected_allergens = [allergen for allergen in user_allergies if allergen in item_ingredients]
+            if detected_allergens:
+                return f"WARNING: I cannot add {real_item.name} to your cart because it contains {', '.join(detected_allergens)}, which matches your allergy profile. Please confirm if you really want this."
 
     CartItem.upsert(current_user.id, real_item.name, quantity, real_item.price)
+    # Notify frontend to refresh cart badge
+    if _socketio is not None:
+        try:
+            _socketio.emit('cart_updated', {})
+        except Exception as e:
+            logger.warning("Failed to emit cart_updated: %s", e)
     return f"Added {quantity}x {real_item.name} to your cart."
 
 
@@ -145,7 +207,7 @@ def view_cart() -> str:
         return "Your cart is empty."
     total = sum(item.quantity * item.unit_price for item in cart_items)
     lines = [f"- {item.quantity}x {item.item_name} (₹{item.quantity * item.unit_price:.2f})" for item in cart_items]
-    return "Your Cart:\n" + "\n".join(lines) + f"\nTotal: ${total:.2f}"
+    return "Your Cart:\n" + "\n".join(lines) + f"\nTotal: ₹{total:.2f}"
 
 
 def remove_from_cart(item_name: str) -> str:
@@ -158,13 +220,18 @@ def remove_from_cart(item_name: str) -> str:
             break
     if target:
         target.delete()
+        if _socketio is not None:
+            try:
+                _socketio.emit('cart_updated', {})
+            except Exception as e:
+                logger.warning("Failed to emit cart_updated: %s", e)
         return f"Removed {target.item_name} from your cart."
     return f"Could not find {item_name} in your cart."
 
 
 def update_user_profile(preferences: str = None, allergies: str = None) -> str:
     """Updates user preferences or allergies."""
-    from app import _get_user_profile, _save_user_profile
+    from db_helpers import _get_user_profile, _save_user_profile
     profile = _get_user_profile(current_user.id)
     if preferences:
         profile["preferences"] = preferences
@@ -178,7 +245,7 @@ def learn_user_preference(preference: str) -> str:
     """Learns a new user preference."""
     if not preference:
         return "No preference provided."
-    from app import _get_user_profile, _save_user_profile
+    from db_helpers import _get_user_profile, _save_user_profile
     profile = _get_user_profile(current_user.id)
     current_prefs = profile.get("preferences", "")
     if preference.lower() in current_prefs.lower():
@@ -203,41 +270,48 @@ def place_order() -> str:
 
     CartItem.clear_by_user(current_user.id)
 
-    bill_msg = f"Order #{new_order.id} confirmed. Total: ${total:.2f}"
+    bill_msg = f"Order #{new_order.id} confirmed. Total: ₹{total:.2f}"
     InboxMessage.create(user_id=current_user.id, subject="Order Confirmation", message=bill_msg)
 
     notify_admin_about_order(new_order)
-    return f"Order #{new_order.id} placed successfully! Total: ${total:.2f}."
+    return f"Order #{new_order.id} placed successfully! Total: ₹{total:.2f}."
 
 
 def get_cooking_tips(item_name: str) -> str:
-    """Returns cooking tips for a dish."""
+    """Generate cooking tips for a menu item using Gemini and verified menu data."""
     item_name = item_name.lower().strip()
     all_items = {i.name.lower(): i for i in MenuItem.get_all()}
     matches = get_close_matches(item_name, all_items.keys(), n=1, cutoff=0.6)
+
     if not matches:
         return f"I couldn't find a dish called '{item_name}'."
+
     item = all_items[matches[0]]
-    tips = f"Cooking Tips for {item.name}:\n"
-    tips += f"- Main Ingredients: {item.ingredients or 'Not specified'}\n"
-    name_lower = item.name.lower()
-    if "curry" in name_lower or "masala" in name_lower:
-        tips += "- Slow cooking brings out the best flavors in curries.\n"
-        tips += "- Toast your spices before adding them for a deeper flavor.\n"
-    elif "biryani" in name_lower:
-        tips += "- Use aged basmati rice for the best texture.\n"
-        tips += "- Layer the rice and meat for authentic dum-style cooking.\n"
-    elif "tandoor" in name_lower or "tikka" in name_lower:
-        tips += "- Marinate overnight for maximum flavor penetration.\n"
-        tips += "- High heat is essential - use a very hot oven or grill.\n"
-    elif "dal" in name_lower or "lentil" in name_lower:
-        tips += "- Finish with a tadka (tempered spices in ghee) for authentic taste.\n"
-        tips += "- Pressure cooking makes lentils creamy and perfectly textured.\n"
-    else:
-        tips += "- Fresh ingredients always make a difference.\n"
-        tips += "- Balance your spices according to taste.\n"
-    tips += f"- Diet Type: {item.diet}"
-    return tips
+
+    system_prompt = """You are a restaurant food assistant.
+Give practical, concise cooking tips for the requested dish.
+Use ONLY the menu information supplied by the application; do not invent
+ingredients or claim that a technique is authentic unless the supplied data supports it.
+Return 3-5 short bullet points. Mention dietary information only if useful.
+This is a recommendation/explanation task, not a database operation."""
+
+    user_prompt = f"""Dish: {item.name}
+Description: {item.description or 'Not specified'}
+Ingredients: {item.ingredients or 'Not specified'}
+Diet: {item.diet or 'Not specified'}
+Flavor profile: {item.flavor_profile or 'Not specified'}"""
+
+    try:
+        response = _invoke_gemini(system_prompt, user_prompt, temperature=0.3)
+        return f"Cooking Tips for {item.name}:\n{response}"
+    except Exception as e:
+        logger.warning("LLM cooking tips failed: %s", e)
+        return (
+            f"Cooking Tips for {item.name}:\n"
+            f"- Main ingredients: {item.ingredients or 'Not specified'}\n"
+            f"- Diet type: {item.diet or 'Not specified'}\n"
+            "- Follow the preparation method recommended by the restaurant."
+        )
 
 
 def submit_rating(item_name: str, rating: int, comment: str = "") -> str:
@@ -258,17 +332,19 @@ def submit_rating(item_name: str, rating: int, comment: str = "") -> str:
 
 
 def get_item_ratings(item_name: str) -> str:
-    """Returns the average rating for a dish."""
-    item_name = item_name.lower().strip()
-    all_items = {i.name.lower(): i for i in MenuItem.get_all()}
-    matches = get_close_matches(item_name, all_items.keys(), n=1, cutoff=0.6)
-    if not matches:
+    """Return actual database rating statistics for a menu item."""
+    from modals import Rating
+    item_name = (item_name or "").strip()
+    item = MenuItem.find_ilike(item_name)
+    if not item:
         return f"I couldn't find a dish called '{item_name}'."
-    real_item = all_items[matches[0]]
-    import random
-    avg_rating = round(random.uniform(4.0, 5.0), 1)
-    num_reviews = random.randint(15, 150)
-    return f"{real_item.name} has an average rating of {avg_rating}/5 based on {num_reviews} reviews."
+    ratings = Rating.get_by_item(item.id)
+    if not ratings:
+        return f"{item.name} has no ratings yet."
+    values = [r.rating for r in ratings if 1 <= r.rating <= 5]
+    avg = sum(values) / len(values)
+    distribution = {str(n): sum(1 for v in values if v == n) for n in range(1, 6)}
+    return f"{item.name}: {avg:.1f}/5 from {len(values)} rating(s). Distribution: {distribution}."
 
 
 def get_pairings(item_name: str) -> str:
@@ -292,34 +368,58 @@ def get_pairings(item_name: str) -> str:
         else:
             return f"Pairing for {item.name}: A refreshing Masala Lemonade or Sparkling Water is always a good choice."
 
-    def solve_with_llm(key):
-        llm = ChatGoogleGenerativeAI(model="gemini-2.0-flash", google_api_key=key, temperature=0.2)
-        bev_list = "\n".join([f"- {b.name}: {b.description} (Flavor: {b.flavor_profile})" for b in beverages])
-        system_msg = """You are a professional restaurant sommelier. Given a dish and a list of available beverages, recommend the BEST pairing. Keep your response concise: Name the beverage and give a 1-sentence reason why it works."""
-        user_msg = f"Dish: {item.name}\nDescription: {item.description}\nFlavor Profile: {item.flavor_profile}\n\nAvailable Beverages:\n{bev_list}"
-        return llm.invoke([SystemMessage(content=system_msg), HumanMessage(content=user_msg)])
+    bev_list = "\n".join(
+        [f"- {b.name}: {b.description} (Flavor: {b.flavor_profile})" for b in beverages]
+    )
+    system_msg = """You are a professional restaurant sommelier specializing in Indian cuisine pairings.
+Given a dish and ONLY the available beverages in our menu, recommend the most harmonious pairing:
+- Spicy / fiery dishes (like Biryani, Tikka, Rogan Josh, Fish Fry) pair best with cooling yogurt drinks like Mango Lassi or Sweet Lassi to tame the heat.
+- Rich & buttery gravies (like Butter Chicken, Dal Makhani, Malai Kofta) pair well with Salted Lassi (tangy digestive) or Fresh Lime Soda to cut through richness.
+- Tandoori starters & savory fried snacks (like Samosa Plate, Kebab, Pakora) pair wonderfully with Fresh Lime Soda or aromatic Masala Chai.
+- Desserts (Gulab Jamun, Ras Malai, Kulfi) pair wonderfully with a warm cup of Masala Chai.
+Do not default to the same drink for every dish. Pick the beverage that genuinely balances the specific flavors, spices, and texture of the dish.
+Keep the response concise (1-2 sentences): name the beverage in bold and give a brief culinary reason why it complements the dish."""
+    user_msg = (
+        f"Dish: {item.name}\n"
+        f"Description: {item.description}\n"
+        f"Flavor Profile: {item.flavor_profile}\n"
+        f"Category: {item.category}\n\n"
+        f"Available Beverages:\n{bev_list}"
+    )
 
     try:
-        km = KeyManager()
-        try:
-            response = solve_with_llm(km.get_current_key())
-        except Exception as e:
-            if ("429" in str(e) or "quota" in str(e).lower()) and km.rotate_key():
-                response = solve_with_llm(km.get_current_key())
-            else:
-                raise e
-        return f"Sommelier Recommendation for {item.name}: {response.content}"
+        response = _invoke_gemini(system_msg, user_msg, temperature=0.7)
+        return f"🍷 Sommelier Recommendation for {item.name}: {response}"
     except Exception as e:
-        print(f"LLM Pairing failed: {e}")
+        logger.warning("LLM pairing failed: %s", e)
         import random
         # Use already-fetched beverages list; re-query if empty
         fallback_bevs = beverages
         if not fallback_bevs:
             fallback_bevs = [i for i in MenuItem.get_all({"category": _re.compile("^beverages?$", _re.IGNORECASE)})]
         if fallback_bevs:
-            random_bev = random.choice(fallback_bevs)
-            return f"🍷 Sommelier Pick for {item.name}: We recommend our **{random_bev.name}** — {random_bev.description or 'a great choice to complement your dish'}."
-        return f"🍷 We recommend pairing {item.name} with a refreshing Mango Lassi or Sparkling Water."
+            name_lower = (item.name or "").lower()
+            desc_lower = (item.description or "").lower()
+            flavor_lower = (item.flavor_profile or "").lower()
+            cat_lower = (item.category or "").lower()
+            bev_map = {b.name.lower(): b for b in fallback_bevs}
+
+            chosen = None
+            if "dessert" in cat_lower or "sweet" in flavor_lower:
+                chosen = bev_map.get("masala chai")
+            elif "spicy" in desc_lower or "spicy" in flavor_lower or any(w in name_lower for w in ["biryani", "rogan", "kadai", "tikka", "fry", "kebab"]):
+                chosen = random.choice([b for b in [bev_map.get("mango lassi"), bev_map.get("sweet lassi")] if b] or fallback_bevs)
+            elif "creamy" in desc_lower or any(w in name_lower for w in ["makhani", "butter", "kofta", "shahi", "paneer"]):
+                chosen = random.choice([b for b in [bev_map.get("salted lassi"), bev_map.get("fresh lime soda")] if b] or fallback_bevs)
+            elif any(w in name_lower for w in ["samosa", "roti", "naan", "bhalla"]):
+                chosen = random.choice([b for b in [bev_map.get("masala chai"), bev_map.get("fresh lime soda")] if b] or fallback_bevs)
+            
+            if not chosen:
+                chosen = random.choice(fallback_bevs)
+
+            reason = chosen.description or f"a delightful complement to {item.name}"
+            return f"🍷 Sommelier Pick for {item.name}: We recommend our **{chosen.name}** — {reason}."
+        return f"🍷 We recommend pairing {item.name} with a refreshing Mango Lassi or Masala Chai."
 
 
 def check_table_availability(date: str, time: str, table_type: str = None) -> str:
@@ -358,26 +458,25 @@ def check_table_availability(date: str, time: str, table_type: str = None) -> st
 def get_reservation_quote(table_type: str, party_size: int, table_quantity: int = 1,
                           seating_preference: str = "indoor", occasion_type: str = "none") -> dict:
     """Returns the estimated cost for a reservation."""
-    table_prices = {
-        'intimate': 200 + (party_size * 100), 'small': 300 + (party_size * 100),
-        'family': 500 + (party_size * 100), 'large': 800 + (party_size * 100),
-        'banquet': 1500 + (party_size * 120)
-    }
-    seating_premiums = {'window': 100, 'indoor': 0, 'outdoor': 50, 'private': 150}
-    occasion_costs = {'none': 0, 'birthday': 500, 'anniversary': 700, 'corporate': 1000}
-    base_unit_cost = table_prices.get(table_type.lower(), 500)
-    total_base_cost = base_unit_cost * table_quantity
-    seating_cost = seating_premiums.get(seating_preference.lower(), 0)
-    occasion_cost = occasion_costs.get(occasion_type.lower(), 0)
-    total_extras = (seating_cost + occasion_cost) * table_quantity
-    bulk_discount = 0
-    if table_quantity >= 3: bulk_discount = total_base_cost * 0.15
-    elif table_quantity >= 2: bulk_discount = total_base_cost * 0.10
-    total_quote = total_base_cost + total_extras - bulk_discount
+    from pricing import calc_reservation_cost, TABLE_CAPACITY
+    tt = (table_type or 'small').lower()
+    max_cap = TABLE_CAPACITY.get(tt, 4) * table_quantity
+    if party_size > max_cap:
+        return {"error": f"A {tt} table seats up to {TABLE_CAPACITY.get(tt, 4)} guests. "
+                         f"Requested {party_size} for {table_quantity} table(s) (max {max_cap})."}
+    cost = calc_reservation_cost(
+        table_type=tt,
+        table_quantity=table_quantity,
+        seating_preference=seating_preference,
+        occasion_type=occasion_type,
+    )
     return {
-        "base_cost": total_base_cost, "extras_cost": total_extras,
-        "bulk_discount": bulk_discount, "total_quote": total_quote, "currency": "INR",
-        "breakdown": f"Table: {total_base_cost}, Extras: {total_extras}, Discount: -{bulk_discount}"
+        "base_cost":    cost['base_cost'],
+        "extras_cost":  cost['extras_cost'],
+        "bulk_discount": cost['bulk_discount'],
+        "total_quote":  cost['total_cost'],
+        "currency":     "INR",
+        "breakdown":    f"Table: ₹{cost['base_cost']}, Extras: ₹{cost['extras_cost']}, Discount: -₹{cost['bulk_discount']}",
     }
 
 
@@ -416,26 +515,15 @@ def book_table(table_type: str, party_size: int, date: str, time: str,
 
     # Calculate cost if not provided
     if total_cost is None:
-        table_prices = {
-            'intimate': 200 + (party_size * 100), 'small': 300 + (party_size * 100),
-            'family': 500 + (party_size * 100), 'large': 800 + (party_size * 100),
-            'banquet': 1500 + (party_size * 120)
-        }
-        seating_premiums = {'window': 100, 'indoor': 0, 'outdoor': 50, 'private': 150}
-        occasion_costs = {'none': 0, 'birthday': 500, 'anniversary': 700, 'corporate': 1000}
-        base_unit_cost = table_prices.get(table_type.lower(), 500)
-        total_base_cost = base_unit_cost * table_quantity
-        seating_cost = seating_premiums.get(seating_preference.lower(), 0)
-        occasion_cost = occasion_costs.get(occasion_type.lower(), 0)
-        total_extras = (seating_cost + occasion_cost) * table_quantity
-        bulk_discount = 0
-        if table_quantity >= 3: bulk_discount = total_base_cost * 0.15
-        elif table_quantity >= 2: bulk_discount = total_base_cost * 0.10
-        promo_discount = 0
-        promo_percents = {'FIRST10': 0.10, 'BULK20': 0.20, 'VIP25': 0.25}
-        if discount_code in promo_percents:
-            promo_discount = (total_base_cost - bulk_discount) * promo_percents[discount_code]
-        total_cost = (total_base_cost - bulk_discount - promo_discount) + total_extras
+        from pricing import calc_reservation_cost
+        cost = calc_reservation_cost(
+            table_type=table_type.lower(),
+            table_quantity=table_quantity,
+            seating_preference=seating_preference,
+            occasion_type=occasion_type,
+            discount_code=discount_code,
+        )
+        total_cost = cost['total_cost']
 
     confirmation_code = 'RES-' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
 

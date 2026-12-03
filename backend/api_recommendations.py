@@ -1,119 +1,81 @@
+"""Recommendation API endpoints for DineSmartAI."""
 from flask import Blueprint, jsonify, request
 from flask_login import login_required, current_user
-from recommendation import (
-    build_collaborative_filtering_model,
-    get_content_based_recommendations,
-    get_time_based_suggestions,
-    cross_recommendations,
-    detect_order_anomalies,
-)
+from recommendation import (build_collaborative_filtering_model, get_content_based_recommendations,
+                            get_time_based_suggestions, cross_recommendations, detect_order_anomalies)
+from modals import MenuItem
+from db_helpers import _get_user_profile
 import logging
 
-recommendations_bp = Blueprint('recommendations', __name__, url_prefix='/api/recommendations')
+recommendations_bp = Blueprint("recommendations", __name__, url_prefix="/api/recommendations")
+log = logging.getLogger(__name__)
 
 
-@recommendations_bp.route('/collaborative', methods=['GET'])
+def _allergies(profile):
+    value=profile.get("allergies","")
+    if isinstance(value,list): return [str(x).strip().lower() for x in value if str(x).strip()]
+    return [x.strip().lower() for x in str(value).split(",") if x.strip()]
+
+
+def _safe_item(item, allergies):
+    text=f"{item.name} {item.ingredients}".lower()
+    return not any(a in text for a in allergies)
+
+
+@recommendations_bp.get("/collaborative")
 @login_required
 def collaborative_recommendations():
-    algo = build_collaborative_filtering_model()
-    if not algo:
-        return jsonify({"message": "No recommendation data available"}), 404
-    recs = cross_recommendations(current_user.id, algo, top_n=5)
-    return jsonify([item.to_dict() for item in recs])
+    model=build_collaborative_filtering_model()
+    if not model: return jsonify({"message":"Not enough rating data for collaborative recommendations.","items":[]}),200
+    recs=cross_recommendations(current_user.id,model,top_n=min(request.args.get("limit",5,type=int),20))
+    allergies=_allergies(_get_user_profile(current_user.id)); recs=[x for x in recs if _safe_item(x,allergies)]
+    return jsonify([x.to_dict() for x in recs])
 
 
-@recommendations_bp.route('/content', methods=['GET'])
+@recommendations_bp.get("/content")
 @login_required
 def content_recommendations():
-    recs = get_content_based_recommendations(current_user.id, top_n=5)
-    return jsonify([item.to_dict() for item in recs])
+    limit=max(1,min(request.args.get("limit",5,type=int),20))
+    recs=get_content_based_recommendations(current_user.id,top_n=limit)
+    return jsonify([x.to_dict() for x in recs])
 
 
-@recommendations_bp.route('/time-based', methods=['GET'])
+@recommendations_bp.get("/time-based")
 def time_based_recommendations():
-    recs = get_time_based_suggestions()
-    return jsonify([item.to_dict() for item in recs])
+    limit=max(1,min(request.args.get("limit",5,type=int),20))
+    days=max(1,min(request.args.get("days",7,type=int),90))
+    return jsonify([x.to_dict() for x in get_time_based_suggestions(limit,days)])
 
 
-@recommendations_bp.route('/anomalies', methods=['GET'])
+@recommendations_bp.get("/anomalies")
 @login_required
 def order_anomalies():
-    anomalies = detect_order_anomalies()
-    return jsonify({"anomalous_order_ids": anomalies})
+    if getattr(current_user,"role","") != "admin": return jsonify({"message":"Admin access required"}),403
+    return jsonify({"anomalous_order_ids":detect_order_anomalies()})
 
 
-@recommendations_bp.route('/nutrition', methods=['GET'])
+@recommendations_bp.get("/nutrition")
 @login_required
 def nutrition_recommendations():
-    from modals import MenuItem
-    from app import _get_user_profile
-
-    profile = _get_user_profile(current_user.id)
-    calorie_goal = profile.get("calorie_goal")
-    protein_goal = profile.get("protein_goal")
-    carb_goal = profile.get("carb_goal")
-    fat_goal = profile.get("fat_goal")
-
-    diet_filter = request.args.get('diet')
-    category_filter = request.args.get('category')
-    search_term = request.args.get('search', '').lower()
-    max_price = request.args.get('max_price', type=float)
-
-    logging.info(f"Nutrition goals for user {current_user.id}: calories={calorie_goal}, protein={protein_goal}, carbs={carb_goal}, fat={fat_goal}")
-
-    if not all([calorie_goal, protein_goal, carb_goal, fat_goal]):
-        logging.warning(f"User {current_user.id} has incomplete nutrition goals.")
-        return jsonify({
-            "status": "missing_goals",
-            "message": "Please complete your nutrition goals in your profile first to get personalized recommendations"
-        }), 200
-
-    import re as _re
-    mongo_filter = {}
-    if diet_filter and diet_filter != 'All':
-        mongo_filter["diet"] = _re.compile(f"^{_re.escape(diet_filter)}$", _re.IGNORECASE)
-    if category_filter and category_filter != 'All':
-        mongo_filter["category"] = _re.compile(f"^{_re.escape(category_filter)}$", _re.IGNORECASE)
-    if max_price is not None:
-        mongo_filter["price"] = {"$lte": max_price}
-
-    items = MenuItem.get_all(mongo_filter)
-
-    user_allergies = profile.get("allergies", "")
-    allergies_list = [a.strip().lower() for a in user_allergies.split(',') if a.strip()]
-
-    filtered_items = []
-    for item in items:
-        item_ingredients = (item.ingredients or "").lower()
-        if any(allergy in item_ingredients for allergy in allergies_list):
-            continue
-        if search_term:
-            if search_term not in (item.name or '').lower() and \
-               search_term not in (item.description or '').lower() and \
-               search_term not in item_ingredients:
-                continue
-        filtered_items.append(item)
-
-    logging.info(f"Filtered menu items: {len(filtered_items)}")
-
-    meal_calorie_limit = calorie_goal / 3
-    meal_protein_limit = protein_goal / 3
-    meal_carb_limit = carb_goal / 3
-    meal_fat_limit = fat_goal / 3
-
-    suitable_items = [
-        item for item in filtered_items
-        if (item.calories or 0) <= meal_calorie_limit
-        and (item.protein or 0) <= meal_protein_limit
-        and (item.carbs or 0) <= meal_carb_limit
-        and (item.fat or 0) <= meal_fat_limit
-    ]
-
-    suitable_items.sort(key=lambda x: abs((x.calories or 0) - meal_calorie_limit) +
-                                       abs((x.protein or 0) - meal_protein_limit) +
-                                       abs((x.carbs or 0) - meal_carb_limit) +
-                                       abs((x.fat or 0) - meal_fat_limit))
-
-    recs = suitable_items[:5]
-    logging.info(f"Returning {len(recs)} nutrition recommendations")
-    return jsonify([item.to_dict() for item in recs])
+    profile=_get_user_profile(current_user.id)
+    goals={k:profile.get(k) for k in ("calorie_goal","protein_goal","carb_goal","fat_goal")}
+    if not all(v is not None and float(v)>0 for v in goals.values()):
+        return jsonify({"status":"missing_goals","message":"Complete your nutrition goals to receive personalized recommendations.","items":[]})
+    diet=request.args.get("diet"); category=request.args.get("category"); search=request.args.get("search","").strip().lower(); max_price=request.args.get("max_price",type=float); min_price=request.args.get("min_price",type=float)
+    filters={}
+    import re
+    if diet and diet.lower()!="all": filters["diet"]=re.compile(f"^{re.escape(diet)}$",re.I)
+    if category and category.lower()!="all": filters["category"]=re.compile(f"^{re.escape(category)}$",re.I)
+    if min_price is not None or max_price is not None:
+        filters["price"]={};
+        if min_price is not None: filters["price"]["$gte"]=max(0,min_price)
+        if max_price is not None: filters["price"]["$lte"]=max(0,max_price)
+    allergies=_allergies(profile); items=[i for i in MenuItem.get_all(filters) if _safe_item(i,allergies)]
+    if search: items=[i for i in items if search in f"{i.name} {i.description} {i.ingredients}".lower()]
+    target={k:float(v)/3 for k,v in goals.items()}
+    def score(i):
+        vals={"calorie_goal":i.calories,"protein_goal":i.protein,"carb_goal":i.carbs,"fat_goal":i.fat}
+        return sum(abs(vals[k]-target[k])/max(target[k],1) for k in target)
+    # Prefer nutritionally close items; items may exceed a single target slightly, so hard filtering does not erase all results.
+    ranked=sorted(items,key=score)
+    return jsonify([i.to_dict() for i in ranked[:5]])

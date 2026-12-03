@@ -3,9 +3,10 @@ import re
 import csv
 import threading
 import json
-from flask import Flask, request, jsonify, session
-from datetime import datetime
+from flask import Flask, request, jsonify, session, Response
+from datetime import datetime, timezone
 from dotenv import load_dotenv
+import analytics
 from flask_login import LoginManager, login_user, logout_user, current_user, login_required
 from modals import (
     init_db, get_db,
@@ -18,6 +19,7 @@ from flask_cors import CORS
 from functools import wraps
 from flask_socketio import SocketIO, emit, join_room
 from api_recommendations import recommendations_bp
+from db_helpers import _get_user_profile, _save_user_profile
 
 # --- AI & ML Imports ---
 from agents.langgraph_orchestrator import LangGraphOrchestrator
@@ -27,7 +29,10 @@ load_dotenv()
 
 # --- Flask App Initialization ---
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key-change-in-production')
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY')
+if not app.config['SECRET_KEY']:
+    raise RuntimeError('SECRET_KEY must be configured in the environment.')
+app.config['MAX_CONTENT_LENGTH'] = int(os.environ.get('MAX_CONTENT_LENGTH', 2 * 1024 * 1024))
 
 # --- MongoDB Connection ---
 from pymongo import MongoClient
@@ -48,7 +53,7 @@ init_db(mongo_db)  # wire up modals.py
 CORS(
     app,
     supports_credentials=True,
-    origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    origins=os.environ.get("FRONTEND_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(","),
     allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     automatic_options=True
@@ -123,8 +128,7 @@ def ordering_agent(user, cart):
 def migrate_csv_to_db():
     """Migrates menu from CSV to MongoDB and syncs with Vector DB (Brain)."""
     print("Starting fresh menu migration...")
-    mongo_db.menu_items.delete_many({})
-
+    # Upsert menu records by normalized name; never delete production menu data.
     csv_path = os.path.join(os.path.dirname(__file__), 'menu.csv')
     if os.path.exists(csv_path):
         with open(csv_path, 'r', encoding='utf-8') as f:
@@ -147,7 +151,8 @@ def migrate_csv_to_db():
                     "flavor_profile": row.get('flavor_profile', ''),
                 })
             if docs:
-                mongo_db.menu_items.insert_many(docs)
+                for doc in docs:
+                    mongo_db.menu_items.update_one({"name": doc.get("name")}, {"$set": doc}, upsert=True)
         print(f"Menu migrated from CSV to MongoDB ({len(docs)} items).")
 
     print("Checking Brain status...")
@@ -192,7 +197,7 @@ def _save_chat_history(user_id, history):
     history = history[-20:]
     mongo_db.chat_sessions.update_one(
         {"user_id": str(user_id)},
-        {"$set": {"history": history, "updated_at": datetime.utcnow()}},
+        {"$set": {"history": history, "updated_at": datetime.now(timezone.utc)}},
         upsert=True,
     )
 
@@ -203,33 +208,14 @@ def _get_pending_reservation(user_id):
 def _save_pending_reservation(user_id, details):
     mongo_db.pending_reservations.update_one(
         {"user_id": str(user_id)},
-        {"$set": {"details": details, "updated_at": datetime.utcnow()}},
+        {"$set": {"details": details, "updated_at": datetime.now(timezone.utc)}},
         upsert=True,
     )
 
 def _clear_pending_reservation(user_id):
     mongo_db.pending_reservations.delete_one({"user_id": str(user_id)})
 
-# --- MongoDB: User Profile Helpers ---
-def _get_user_profile(user_id):
-    doc = mongo_db.user_profiles.find_one({"user_id": str(user_id)}, {"_id": 0})
-    return doc if doc else {}
-
-def _save_user_profile(user_id, profile_data):
-    # Always coerce allergies/preferences to string before saving
-    for field in ("allergies", "preferences"):
-        val = profile_data.get(field, "")
-        if isinstance(val, list):
-            profile_data[field] = ", ".join(str(v) for v in val if v)
-        else:
-            profile_data[field] = str(val) if val else ""
-    profile_data["user_id"] = str(user_id)
-    profile_data["updated_at"] = datetime.utcnow()
-    mongo_db.user_profiles.update_one(
-        {"user_id": str(user_id)},
-        {"$set": profile_data},
-        upsert=True
-    )
+# --- MongoDB: User Profile Helpers are in db_helpers.py ---
 
 def _merge_user_profile(user):
     base = {"id": user.id, "username": user.username, "role": user.role}
@@ -272,7 +258,7 @@ def _build_ai_backend_context(user, chat_history):
 
     merged_user = _merge_user_profile(user)
     lines = [
-        "BACKEND CONTEXT FOR DINESMARTAI",
+        "BACKEND CONTEXT FOR FEASTMIND",
         "Use this database context together with the latest user message.",
         "",
         "Current user:",
@@ -454,11 +440,13 @@ def _item_has_allergy(item, allergies):
     return any(allergy and allergy in text for allergy in allergies)
 
 def _first_available_item(names, allergies):
+    import random
+    safe_items = []
     for name in names:
         item = _find_menu_item(name)
         if item and not _item_has_allergy(item, allergies):
-            return item
-    return None
+            safe_items.append(item)
+    return random.choice(safe_items) if safe_items else None
 
 def _build_group_menu_plan(user_message, user, chat_history=None):
     history_text = " ".join(msg.get("content", "") for msg in (chat_history or [])[-8:])
@@ -482,7 +470,8 @@ def _build_group_menu_plan(user_message, user, chat_history=None):
     bread = _first_available_item(["Butter Naan", "Garlic Naan", "Tandoori Roti"], allergies)
     side = _first_available_item(["Boondi Raita", "Green Salad", "Papadum"], allergies)
     dessert = _first_available_item(["Gulab Jamun", "Gajar ka Halwa", "Kulfi"], allergies)
-    drink = _first_available_item(["Fresh Lime Soda", "Sweet Lassi", "Salted Lassi", "Soft Drink"], allergies)
+    drink_options = ["Mango Lassi", "Sweet Lassi", "Fresh Lime Soda", "Salted Lassi"] if non_veg else ["Sweet Lassi", "Fresh Lime Soda", "Mango Lassi", "Salted Lassi"]
+    drink = _first_available_item(drink_options, allergies)
 
     quantities = []
     starter_qty = max(2, round(party_size * 0.6))
@@ -564,6 +553,9 @@ def route_user_request(user_message: str) -> str:
     global orchestrator
     if not orchestrator:
         orchestrator = LangGraphOrchestrator(socketio)
+        # Wire socketio into tools.py to enable admin notifications without circular imports
+        from agents.tools import set_socketio as _set_socketio
+        _set_socketio(socketio)
         print("--- [LangGraph Orchestrator] Initialized lazy-loaded. ---")
 
     chat_history = _get_chat_history(current_user.id)
@@ -587,13 +579,12 @@ def route_user_request(user_message: str) -> str:
     is_multi_intent = has_spatial and has_culinary
     is_planning = any(w in user_msg_lower for w in planning_keywords)
 
-    if not is_multi_intent and not is_planning:
-        reservation_reply = _handle_pending_reservation(user_message, chat_history)
-        if reservation_reply:
-            return reservation_reply
-        menu_plan_reply = _build_group_menu_plan(user_message, current_user, chat_history)
-        if menu_plan_reply:
-            return menu_plan_reply
+    # Always attempt to finalise a pending reservation first — even on multi-intent or planning
+    # messages — so a confirmation phrase like "yes, book it" is never passed to the AI agent
+    # which would cause a duplicate booking via tools.book_table.
+    reservation_reply = _handle_pending_reservation(user_message, chat_history)
+    if reservation_reply:
+        return reservation_reply
 
     backend_context = _build_ai_backend_context(current_user, chat_history)
 
@@ -605,15 +596,52 @@ def route_user_request(user_message: str) -> str:
         else:
             lc_history.append(AIMessage(content=msg['content']))
 
-    return orchestrator.route_request(user_message, lc_history, backend_context)
+    # 1. Primary path: Have AI Specialists craft the plan using real menu tools & LLM reasoning
+    try:
+        ai_reply = orchestrator.route_request(user_message, lc_history, backend_context)
+        if ai_reply and str(ai_reply).strip():
+            return ai_reply
+    except Exception as e:
+        print(f"--- [AI Orchestrator Notice] AI generation failed, invoking fallback: {e} ---")
+
+    # 2. Fallback path: If AI is temporarily unavailable, use rule-based group plan as fallback
+    fallback_plan = _build_group_menu_plan(user_message, current_user, chat_history)
+    if fallback_plan:
+        return fallback_plan
+
+    return "I'm having a little trouble connecting to our culinary specialists right now. Please try asking again in a moment!"
 
 # --- Admin decorator ---
 def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if not current_user.is_authenticated or current_user.role != 'admin':
-            return jsonify({'message': 'Admin access required'}), 403
-        return f(*args, **kwargs)
+        # 1. Session check via Flask-Login
+        if current_user.is_authenticated and getattr(current_user, 'role', '') == 'admin':
+            return f(*args, **kwargs)
+
+        # 2. Header-based check (Bearer token or X-Admin-Key for Postman & external consumers)
+        auth_header = request.headers.get('Authorization', '')
+        api_key = request.headers.get('X-Admin-Key', '')
+        admin_key = os.environ.get('ADMIN_API_KEY')
+        if not admin_key:
+            return jsonify({'message': 'Admin API key is not configured'}), 503
+
+        if api_key == admin_key or auth_header == f"Bearer {admin_key}":
+            return f(*args, **kwargs)
+
+        # 3. HTTP Basic Auth
+        if auth_header.startswith('Basic '):
+            import base64
+            try:
+                auth_decoded = base64.b64decode(auth_header[6:]).decode('utf-8')
+                u, p = auth_decoded.split(':', 1)
+                admin_user = User.get_by_username(u)
+                if admin_user and admin_user.role == 'admin' and admin_user.check_password(p):
+                    return f(*args, **kwargs)
+            except Exception:
+                pass
+
+        return jsonify({'message': 'Admin access required'}), 403
     return decorated_function
 
 # ============================================================
@@ -828,17 +856,26 @@ def get_cooking_tips():
 @admin_required
 def admin_add_dish():
     data = request.get_json()
+    if not data or not data.get('name') or not str(data.get('name', '')).strip():
+        return jsonify({"message": "Dish name is required"}), 400
+
+    def to_float(val, default=0.0):
+        try:
+            return float(val) if val not in (None, '', 'null') else default
+        except (TypeError, ValueError):
+            return default
+
     new_dish = MenuItem.create(
-        name=data['name'],
+        name=str(data['name']).strip(),
         description=data.get('description', ''),
-        price=float(data['price']),
+        price=to_float(data.get('price'), 0.0),
         category=data.get('category', ''),
         ingredients=data.get('ingredients', ''),
         diet=data.get('diet', ''),
-        calories=float(data.get('calories', 0)),
-        protein=float(data.get('protein', 0)),
-        carbs=float(data.get('carbs', 0)),
-        fat=float(data.get('fat', 0)),
+        calories=to_float(data.get('calories')),
+        protein=to_float(data.get('protein')),
+        carbs=to_float(data.get('carbs')),
+        fat=to_float(data.get('fat')),
         flavor_profile=data.get('flavor_profile', ''),
         image_url=data.get('image_url', ''),
         cooking_tips=data.get('cooking_tips', ''),
@@ -863,12 +900,23 @@ def admin_update_dish(item_id):
     if not item:
         return jsonify({"message": "Item not found"}), 404
     data = request.get_json()
-    item.name = data.get('name', item.name)
+
+    def to_float(val, default=0.0):
+        try:
+            return float(val) if val not in (None, '', 'null') else default
+        except (TypeError, ValueError):
+            return default
+
+    item.name = str(data.get('name', item.name)).strip() or item.name
     item.description = data.get('description', item.description)
-    item.price = float(data.get('price', item.price))
+    item.price = to_float(data.get('price'), item.price)
     item.category = data.get('category', item.category)
     item.ingredients = data.get('ingredients', item.ingredients)
     item.diet = data.get('diet', item.diet)
+    item.calories = to_float(data.get('calories'), item.calories)
+    item.protein = to_float(data.get('protein'), item.protein)
+    item.carbs = to_float(data.get('carbs'), item.carbs)
+    item.fat = to_float(data.get('fat'), item.fat)
     item.save()
     return jsonify(item.to_dict())
 
@@ -982,116 +1030,178 @@ def mark_message_read(message_id):
 @login_required
 def my_bookings():
     reservations = Reservation.get_by_user(current_user.id)
+    # Sort by created_at descending — newest first
+    reservations.sort(key=lambda r: r.created_at if r.created_at else '', reverse=True)
     return jsonify([r.to_dict() for r in reservations])
 
 @app.route('/api/reservations/availability', methods=['GET'])
 def check_availability():
-    date_str = request.args.get('date')
+    date_str   = request.args.get('date')
+    time_str   = request.args.get('time', '')
     table_type = request.args.get('table_type')
     if not date_str or not table_type:
         return jsonify({"message": "date and table_type are required"}), 400
-    try:
-        datetime.strptime(date_str, '%Y-%m-%d')
-    except ValueError:
-        return jsonify({"message": "Invalid date format. Use YYYY-MM-DD"}), 400
 
     table = TableInventory.get_by_type(table_type)
     if not table:
-        return jsonify({"available": False, "message": f"No tables of type '{table_type}' found"}), 404
+        TableInventory.upsert(table_type, 5)
+        table = TableInventory.get_by_type(table_type)
 
-    existing_bookings = Reservation.count_confirmed_by_date(table_type, date_str)
-    available_count = max(0, table.total_quantity - existing_bookings)
+    # Use time-slot check if time provided, otherwise check whole day
+    if time_str:
+        booked = Reservation.count_confirmed(table_type, date_str, time_str)
+    else:
+        booked = Reservation.count_confirmed_by_date(table_type, date_str)
+
+    available_count = max(0, table.total_quantity - booked)
     return jsonify({
         "available": available_count > 0,
         "available_count": available_count,
+        "total": table.total_quantity,
+        "booked": booked,
         "table_type": table_type,
-        "date": date_str
+        "date": date_str,
     })
 
 @app.route('/api/reservations/quote', methods=['POST'])
 @login_required
 def reservation_quote():
+    from pricing import calc_reservation_cost, TABLE_CAPACITY, PROMO_CODES
     data = request.get_json()
-    table_type = data.get('table_type')
-    party_size = data.get('party_size')
-    date_str = data.get('date')
-    time_str = data.get('time')
-    occasion_type = data.get('occasion_type', 'none')
-    if not all([table_type, party_size, date_str, time_str]):
-        return jsonify({"message": "table_type, party_size, date, and time are required"}), 400
-    try:
-        datetime.strptime(date_str, '%Y-%m-%d')
-    except ValueError:
-        return jsonify({"message": "Invalid date format. Use YYYY-MM-DD"}), 400
-    table = TableInventory.get_by_type(table_type)
-    if not table:
-        return jsonify({"message": f"Table type '{table_type}' not found"}), 404
-    existing_bookings = Reservation.count_confirmed_by_date(table_type, date_str)
-    available_count = table.total_quantity - existing_bookings
-    quote = {
-        "table_type": table_type,
-        "party_size": party_size,
-        "date": date_str,
-        "time": time_str,
-        "occasion_type": occasion_type,
-        "available": available_count > 0,
-        "available_count": max(0, available_count),
-        "price_per_head": 0,
-        "estimated_total": 0
-    }
-    return jsonify(quote)
+    table_type         = (data.get('table_type') or 'small').lower()
+    party_size         = int(data.get('party_size', 1))
+    table_quantity     = int(data.get('table_quantity', 1))
+    seating_preference = data.get('seating_preference', 'indoor')
+    occasion_type      = data.get('occasion_type', 'none')
+    discount_code      = (data.get('discount_code') or '').upper().strip() or None
+
+    if not table_type:
+        return jsonify({"error": "table_type is required"}), 400
+
+    # Validate party size against table capacity
+    max_capacity = TABLE_CAPACITY.get(table_type, 4) * table_quantity
+    if party_size > max_capacity:
+        return jsonify({"error": f"A {table_type} table fits up to {TABLE_CAPACITY.get(table_type, 4)} guests. "
+                                 f"You requested {party_size} for {table_quantity} table(s) (max {max_capacity})."}), 400
+
+    if discount_code and discount_code not in PROMO_CODES:
+        return jsonify({"error": f"Invalid discount code: {discount_code}"}), 400
+
+    cost = calc_reservation_cost(
+        table_type=table_type,
+        table_quantity=table_quantity,
+        seating_preference=seating_preference,
+        occasion_type=occasion_type,
+        discount_code=discount_code,
+    )
+
+    return jsonify({
+        "table_type":      table_type,
+        "party_size":      party_size,
+        "table_quantity":  table_quantity,
+        "base_cost":       cost['base_cost'],
+        "extras_cost":     cost['extras_cost'],
+        "bulk_discount":   cost['bulk_discount'],
+        "promo_discount":  cost['promo_discount'],
+        "total_quote":     cost['total_cost'],
+        "currency":        "INR",
+    })
 
 @app.route('/api/reservations/book', methods=['POST'])
 @login_required
 def book_reservation():
     import random, string
     data = request.get_json()
-    table_type = data.get('table_type')
-    party_size = data.get('party_size')
-    date_str = data.get('date')
-    time_str = data.get('time')
-    occasion_type = data.get('occasion_type', 'none')
+    table_type       = data.get('table_type')
+    party_size       = data.get('party_size')
+    date_str         = data.get('date')
+    time_str         = data.get('time')
+    occasion_type    = data.get('occasion_type', 'none')
     special_requests = data.get('special_requests', '')
+    seating_preference = data.get('seating_preference', 'indoor')
+    table_quantity   = int(data.get('table_quantity', 1))
+    discount_code    = (data.get('discount_code') or '').upper().strip() or None
+
     if not all([table_type, party_size, date_str, time_str]):
-        return jsonify({"message": "table_type, party_size, date, and time are required"}), 400
+        return jsonify({"error": "table_type, party_size, date, and time are required"}), 400
     try:
         datetime.strptime(date_str, '%Y-%m-%d')
         datetime.strptime(time_str, '%H:%M')
     except ValueError as e:
-        return jsonify({"message": f"Invalid date/time format: {e}"}), 400
+        return jsonify({"error": f"Invalid date/time format: {e}"}), 400
+
     table = TableInventory.get_by_type(table_type)
     if not table:
-        return jsonify({"message": f"Table type '{table_type}' not found"}), 404
-    existing_bookings = Reservation.count_confirmed_by_date(table_type, date_str)
-    if existing_bookings >= table.total_quantity:
-        return jsonify({"message": f"No {table_type} tables available on {date_str}"}), 409
-    confirmation_code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=8))
+        # Auto-create table inventory if missing
+        TableInventory.upsert(table_type, 5)
+        table = TableInventory.get_by_type(table_type)
+
+    existing_bookings = Reservation.count_confirmed(table_type, date_str, time_str)
+    if existing_bookings + table_quantity > table.total_quantity:
+        remaining = max(0, table.total_quantity - existing_bookings)
+        return jsonify({"error": f"Only {remaining} {table_type} table(s) available at {time_str} on {date_str}."}), 409
+
+    # Validate party size against table capacity
+    from pricing import calc_reservation_cost, TABLE_CAPACITY, PROMO_CODES
+    max_capacity = TABLE_CAPACITY.get(table_type.lower(), 4) * table_quantity
+    party_size = int(party_size)
+    if party_size > max_capacity:
+        return jsonify({"error": f"A {table_type} table fits up to {TABLE_CAPACITY.get(table_type.lower(), 4)} guests. "
+                                 f"You requested {party_size} for {table_quantity} table(s) (max {max_capacity})."}), 400
+
+    if discount_code and discount_code not in PROMO_CODES:
+        return jsonify({"error": f"Invalid discount code: {discount_code}"}), 400
+
+    cost = calc_reservation_cost(
+        table_type=table_type,
+        table_quantity=table_quantity,
+        seating_preference=seating_preference,
+        occasion_type=occasion_type,
+        discount_code=discount_code,
+    )
+    total_cost = cost['total_cost']
+
+    confirmation_code = 'RES-' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+
     reservation = Reservation.create(
         user_id=current_user.id,
         table_type=table_type,
         party_size=int(party_size),
+        table_quantity=table_quantity,
         reservation_date=date_str,
         reservation_time=time_str,
+        seating_preference=seating_preference,
         occasion_type=occasion_type,
         special_requests=special_requests,
+        discount_code=discount_code,
+        total_cost=total_cost,
         status='confirmed',
         confirmation_code=confirmation_code,
-        table_quantity=1,
     )
+
     InboxMessage.create(
         user_id=current_user.id,
         subject=f"Reservation Confirmed - {confirmation_code}",
-        message=f"Your reservation has been confirmed!\n\nConfirmation Code: {confirmation_code}\nTable Type: {table_type}\nParty Size: {party_size}\nDate: {date_str}\nTime: {time_str}\nOccasion: {occasion_type}\n\nThank you for choosing DineSmartAI!"
+        message=(
+            f"Your reservation has been confirmed!\n\n"
+            f"Confirmation Code: {confirmation_code}\n"
+            f"Table: {table_type.title()} × {table_quantity}\n"
+            f"Party Size: {party_size}\n"
+            f"Date: {date_str} at {time_str}\n"
+            f"Seating: {seating_preference.title()}\n"
+            f"Occasion: {occasion_type.title()}\n"
+            f"Total Cost: ₹{total_cost}\n\n"
+            f"Thank you for choosing DineSmartAI!"
+        )
     )
+
     try:
         socketio.emit('new_reservation', reservation.to_dict(), room='admins_room')
     except Exception as e:
         print(f"Failed to emit new_reservation: {e}")
-    return jsonify({
-        "message": "Reservation confirmed successfully!",
-        "confirmation_code": confirmation_code,
-        "reservation": reservation.to_dict()
-    }), 201
+
+    # Return flat dict so BookingPage can read fields directly
+    return jsonify(reservation.to_dict()), 201
 
 @app.route('/api/reservations/<reservation_id>/cancel', methods=['POST'])
 @login_required
@@ -1106,21 +1216,22 @@ def cancel_reservation(reservation_id):
     return jsonify({"message": "Reservation cancelled successfully"})
 
 @app.route('/api/admin/reservations', methods=['GET'])
-@login_required
 @admin_required
 def admin_get_reservations():
+    status_filter = request.args.get('status')
     reservations = Reservation.get_all()
-    return jsonify([r.to_dict() for r in reservations])
+    if status_filter and status_filter != 'all':
+        reservations = [r for r in reservations if getattr(r, 'status', '').lower() == status_filter.lower()]
+    serialized = [r.to_dict() for r in reservations]
+    return jsonify({"reservations": serialized, "total": len(serialized)})
 
 @app.route('/api/admin/tables', methods=['GET'])
-@login_required
 @admin_required
 def admin_get_tables():
     tables = TableInventory.get_all()
     return jsonify([t.to_dict() for t in tables])
 
 @app.route('/api/admin/tables/update', methods=['POST'])
-@login_required
 @admin_required
 def admin_update_tables():
     data = request.get_json()
@@ -1130,6 +1241,63 @@ def admin_update_tables():
             total_quantity=item.get('total_tables', item.get('total_quantity', 1))
         )
     return jsonify({"message": "Table inventory updated successfully"})
+
+# --- Admin Analytics & Matplotlib Visualizations ---
+@app.route('/api/admin/analytics', methods=['GET'])
+@admin_required
+def admin_get_analytics():
+    """
+    Returns aggregated business intelligence metrics and pre-rendered Matplotlib/Seaborn charts.
+    Query Params:
+      date: optional YYYY-MM-DD string to analyze a particular day's hourly velocity
+      include_charts: 'true' (default) or 'false'
+      sales_chart_type: bar | line | area | scatter | pie | donut (default: bar)
+      customer_chart_type: bar | line | area | scatter | pie | donut (default: bar)
+      dishes_chart_type: bar | line | area | scatter | pie | donut (default: bar)
+    """
+    target_date = request.args.get('date')
+    include_charts = request.args.get('include_charts', 'true').lower() != 'false'
+    sales_ct = request.args.get('sales_chart_type', 'bar')
+    customer_ct = request.args.get('customer_chart_type', 'bar')
+    dishes_ct = request.args.get('dishes_chart_type', 'bar')
+
+    try:
+        if include_charts:
+            data = analytics.generate_all_analytics_payload(
+                target_date=target_date,
+                sales_chart_type=sales_ct,
+                customer_chart_type=customer_ct,
+                dishes_chart_type=dishes_ct
+            )
+        else:
+            data = analytics.get_analytics_data(target_date=target_date)
+        return jsonify(data), 200
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": "Failed to calculate analytics", "details": str(e)}), 500
+
+@app.route('/api/admin/analytics/charts/sales.png', methods=['GET'])
+@admin_required
+def admin_get_sales_chart_png():
+    target_date = request.args.get('date')
+    chart_type = request.args.get('chart_type', 'bar')
+    _, img_bytes = analytics.generate_sales_chart(date_str=target_date, chart_type=chart_type)
+    return Response(img_bytes, mimetype='image/png')
+
+@app.route('/api/admin/analytics/charts/customer.png', methods=['GET'])
+@admin_required
+def admin_get_customer_chart_png():
+    chart_type = request.args.get('chart_type', 'bar')
+    _, img_bytes = analytics.generate_customer_chart(chart_type=chart_type)
+    return Response(img_bytes, mimetype='image/png')
+
+@app.route('/api/admin/analytics/charts/dishes.png', methods=['GET'])
+@admin_required
+def admin_get_dishes_chart_png():
+    chart_type = request.args.get('chart_type', 'bar')
+    _, img_bytes = analytics.generate_dish_popularity_chart(chart_type=chart_type)
+    return Response(img_bytes, mimetype='image/png')
 
 # --- Favorites ---
 @app.route('/api/favorites/toggle', methods=['POST'])
@@ -1182,8 +1350,12 @@ def rate_item(item_id):
 @app.route("/api/ai/chat", methods=["POST"])
 @login_required
 def api_ai_chat():
-    user_message = request.json.get('message', '')
-    print(f"\n--- [API] Chat Request ---\nUser: {user_message}\n---", flush=True)
+    payload = request.get_json(silent=True) or {}
+    user_message = str(payload.get('message', '')).strip()
+    if not user_message:
+        return jsonify({"message": "Message is required."}), 400
+    if len(user_message) > 4000:
+        return jsonify({"message": "Message is too long. Maximum length is 4000 characters."}), 400
     chat_history = _get_chat_history(current_user.id)
     try:
         bot_reply = route_user_request(user_message)
@@ -1205,12 +1377,27 @@ def api_ai_chat_history():
     chat_history = _get_chat_history(current_user.id)
     return jsonify({"history": chat_history})
 
+@app.route("/api/ai/chat/history", methods=["DELETE"])
+@login_required
+def api_ai_clear_chat_history():
+    mongo_db.chat_sessions.delete_one({"user_id": str(current_user.id)})
+    return jsonify({"message": "Chat history cleared."})
+
 # --- Socket.IO ---
 @socketio.on('join')
 def on_join(data):
     if current_user.is_authenticated and data.get('role') == 'admin' and current_user.role == 'admin':
         join_room('admins_room')
         print(f"Admin '{current_user.username}' joined admin room.")
+
+@app.get("/api/health")
+def health_check():
+    try:
+        mongo_db.command("ping")
+        return jsonify({"status": "ok", "service": "FeastMind", "database": "connected"})
+    except Exception:
+        return jsonify({"status": "degraded", "service": "FeastMind", "database": "unavailable"}), 503
+
 
 # --- Main Startup ---
 if __name__ == "__main__":
@@ -1229,4 +1416,4 @@ if __name__ == "__main__":
         User.create(username='admin@gmail.com', password='admin123', role='admin')
         print("Admin user created.")
 
-    socketio.run(app, host="0.0.0.0", port=5000, debug=True, use_reloader=False)
+    socketio.run(app, host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", 5000)), debug=os.environ.get("FLASK_DEBUG", "0") == "1", use_reloader=False)

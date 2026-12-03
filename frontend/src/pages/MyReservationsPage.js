@@ -1,7 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { Link } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
 import { FaCalendarAlt, FaClock, FaUsers, FaCheckCircle, FaTimesCircle, FaPlus } from 'react-icons/fa';
+
+axios.defaults.withCredentials = true;
 
 const STATUS_COLORS = {
     confirmed: { color: '#39ff14', bg: 'rgba(57,255,20,0.1)', icon: <FaCheckCircle /> },
@@ -14,25 +17,33 @@ const OCCASION_ICONS = {
 };
 
 function MyReservationsPage() {
+    const { currentUser } = useAuth();
     const [reservations, setReservations] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [cancelling, setCancelling] = useState(null);
 
     useEffect(() => {
+        // Fetch immediately — session cookie handles auth
+        // Also re-fetch when currentUser changes (login state)
         fetchReservations();
-    }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [currentUser]);
 
     const fetchReservations = async () => {
+        setLoading(true);
         try {
-            const res = await axios.get('/api/reservations/my-bookings');
+            const res = await axios.get('/api/reservations/my-bookings', { withCredentials: true });
             const data = res.data;
-            const reservationsList = Array.isArray(data)
-                ? data
-                : data?.reservations || [];
-            setReservations(reservationsList);
+            const list = Array.isArray(data) ? data : (data?.reservations || []);
+            setReservations(list);
+            setError('');
         } catch (err) {
-            setError('Failed to load reservations.');
+            if (err.response?.status === 401) {
+                setError('Please log in to view your reservations.');
+            } else {
+                setError('Failed to load reservations. Please refresh.');
+            }
         } finally {
             setLoading(false);
         }
@@ -53,6 +64,13 @@ function MyReservationsPage() {
 
     if (loading) return <div className="page-content" style={{ textAlign: 'center', paddingTop: '8rem', color: 'var(--neon-cyan)' }}>Loading reservations...</div>;
 
+    if (!currentUser) return (
+        <div className="page-content" style={{ textAlign: 'center', paddingTop: '8rem' }}>
+            <p style={{ color: 'var(--text-muted)', marginBottom: '1rem' }}>Please log in to view your reservations.</p>
+            <Link to="/login" className="btn btn-primary" style={{ textDecoration: 'none' }}>Log In</Link>
+        </div>
+    );
+
     return (
         <div className="my-reservations-page page-content">
             <div className="menu-header">
@@ -72,6 +90,7 @@ function MyReservationsPage() {
                 <div className="empty-orders-view glass-panel animate-in" style={{ textAlign: 'center', padding: '4rem 2rem', borderRadius: '20px' }}>
                     <div style={{ fontSize: '4rem', marginBottom: '1rem' }}>📅</div>
                     <h3 style={{ color: 'var(--text-primary)', marginBottom: '0.5rem' }}>No reservations yet</h3>
+                    <p style={{ color: 'var(--text-muted)', marginBottom: '0.5rem' }}>Logged in as: <strong style={{color:'var(--neon-cyan)'}}>{currentUser?.username}</strong></p>
                     <p style={{ color: 'var(--text-muted)', marginBottom: '2rem' }}>Book a table for your next dining experience.</p>
                     <Link to="/book-table" className="btn btn-primary" style={{ textDecoration: 'none' }}>Book a Table</Link>
                 </div>
@@ -81,7 +100,7 @@ function MyReservationsPage() {
                         const statusStyle = STATUS_COLORS[res.status] || STATUS_COLORS.confirmed;
                         const isPast = new Date(`${res.reservation_date}T${res.reservation_time}`) < new Date();
                         return (
-                            <div key={res.id} className="reservation-card glass-panel animate-in" style={{ animationDelay: `${index * 0.08}s` }}>
+                            <div key={res.id} className="reservation-card glass-panel" style={{ animationDelay: `${index * 0.08}s` }}>
                                 <div className="res-card-header">
                                     <div className="res-code">
                                         <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Confirmation</span>
@@ -141,8 +160,7 @@ function MyReservationsPage() {
             <style>{`
                 .my-reservations-page { max-width: 900px; margin: 0 auto; padding: 2rem; }
                 .reservations-grid { display: flex; flex-direction: column; gap: 1.5rem; }
-                .reservation-card { border-radius: 16px; overflow: hidden; opacity: 0; transform: translateY(20px); }
-                .reservation-card.animate-in { animation: cardReveal 0.5s cubic-bezier(0.23,1,0.32,1) forwards; }
+                .reservation-card { border-radius: 16px; overflow: hidden; }
                 .res-card-header { display: flex; justify-content: space-between; align-items: center; padding: 1.25rem 1.5rem; border-bottom: 1px solid rgba(0,243,255,0.1); }
                 .res-code { display: flex; flex-direction: column; gap: 0.25rem; }
                 .res-card-body { padding: 1.5rem; display: flex; flex-direction: column; gap: 0.75rem; }

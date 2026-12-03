@@ -1,0 +1,25 @@
+/* PrimaryButton.css */
+.primary-button {
+  background: linear-gradient(135deg, var(--primary-accent), var(--secondary-accent));
+  color: #fff;
+  border: none;
+  border-radius: var(--radius);
+  padding: 0.6rem 1.2rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.3s, transform 0.2s, box-shadow 0.2s;
+  box-shadow: var(--elevation1);
+}
+
+.primary-button:hover {
+  background: linear-gradient(135deg, var(--secondary-accent), var(--primary-accent));
+  transform: translateY(-2px);
+  box-shadow: var(--elevation2);
+}
+
+.primary-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: var(--glass-bg);
+}

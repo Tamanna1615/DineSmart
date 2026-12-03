@@ -36,8 +36,32 @@ function Navbar() {
                 <div className="navbar-container">
                     {/* Logo */}
                     <Link className="navbar-logo" to="/" onClick={closeMobileMenu}>
-                        <span className="logo-icon">🌶️</span>
-                        <span className="logo-text">DineSmartAI</span>
+                        <svg className="logo-svg" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+                            <defs>
+                                <linearGradient id="logoGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+                                    <stop offset="0%" stopColor="#00d4ff"/>
+                                    <stop offset="50%" stopColor="#7b61ff"/>
+                                    <stop offset="100%" stopColor="#b026ff"/>
+                                </linearGradient>
+                            </defs>
+                            
+                            {/* Plate circle */}
+                            <circle cx="24" cy="24" r="20" stroke="url(#logoGradient)" strokeWidth="2" fill="none"/>
+                            
+                            {/* Fork */}
+                            <path d="M16 14 L16 22 M14 14 L14 20 M18 14 L18 20" stroke="url(#logoGradient)" strokeWidth="1.8" strokeLinecap="round"/>
+                            <line x1="16" y1="22" x2="16" y2="30" stroke="url(#logoGradient)" strokeWidth="1.8" strokeLinecap="round"/>
+                            
+                            {/* Knife */}
+                            <line x1="32" y1="14" x2="32" y2="30" stroke="url(#logoGradient)" strokeWidth="2" strokeLinecap="round"/>
+                            <path d="M30 14 L34 14 L32 18 Z" fill="url(#logoGradient)"/>
+                            
+                            {/* AI dot indicator */}
+                            <circle cx="24" cy="38" r="2" fill="#00d4ff">
+                                <animate attributeName="opacity" values="0.4;1;0.4" dur="2s" repeatCount="indefinite"/>
+                            </circle>
+                        </svg>
+                        <span className="logo-text">FeastMind</span>
                     </Link>
 
                     {/* Mobile Toggle */}
@@ -120,11 +144,18 @@ function Navbar() {
 
                                 {/* Admin Link */}
                                 {currentUser.role === 'admin' && (
-                                    <li className="nav-item">
-                                        <Link className="nav-link admin-link" to="/admin-dashboard" onClick={closeMobileMenu}>
-                                            🛡️ Admin
-                                        </Link>
-                                    </li>
+                                    <>
+                                        <li className="nav-item">
+                                            <Link className="nav-link admin-link" to="/admin-analytics" onClick={closeMobileMenu}>
+                                                📊 Analytics
+                                            </Link>
+                                        </li>
+                                        <li className="nav-item">
+                                            <Link className="nav-link admin-link" to="/admin-dashboard" onClick={closeMobileMenu}>
+                                                🛡️ Admin
+                                            </Link>
+                                        </li>
+                                    </>
                                 )}
 
                                 {/* Logout */}
@@ -155,9 +186,12 @@ function Navbar() {
 
             <style jsx>{`
                 .navbar-premium {
-                    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+                    background: rgba(8, 8, 20, 0.9);
+                    backdrop-filter: blur(20px);
+                    -webkit-backdrop-filter: blur(20px);
                     padding: 0;
-                    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+                    box-shadow: 0 1px 0 rgba(255,255,255,0.06), 0 4px 30px rgba(0, 0, 0, 0.4);
+                    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
                     position: sticky;
                     top: 0;
                     z-index: 1000;
@@ -188,8 +222,9 @@ function Navbar() {
                     transform: scale(1.05);
                 }
 
-                .logo-icon {
-                    font-size: 2rem;
+                .logo-svg {
+                    flex-shrink: 0;
+                    filter: drop-shadow(0 0 8px rgba(0, 212, 255, 0.4));
                 }
 
                 .logo-text {
@@ -272,18 +307,19 @@ function Navbar() {
                     position: absolute;
                     top: 100%;
                     left: 0;
-                    background: #16213e;
-                    border: 1px solid rgba(0, 212, 255, 0.3);
-                    border-radius: 8px;
+                    background: rgba(15, 15, 35, 0.98);
+                    backdrop-filter: blur(20px);
+                    border: 1px solid rgba(0, 212, 255, 0.25);
+                    border-radius: 14px;
                     padding: 8px 0;
-                    min-width: 200px;
+                    min-width: 220px;
                     list-style: none;
                     margin-top: 8px;
                     opacity: 0;
                     visibility: hidden;
                     transform: translateY(-10px);
-                    transition: all 0.3s;
-                    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+                    transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+                    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(0, 212, 255, 0.1);
                 }
 
                 .dropdown-menu.show {
@@ -328,14 +364,16 @@ function Navbar() {
                         right: -100%;
                         width: 280px;
                         height: calc(100vh - 70px);
-                        background: #1a1a2e;
+                        background: rgba(10, 10, 25, 0.98);
+                        backdrop-filter: blur(20px);
                         flex-direction: column;
                         align-items: flex-start;
                         padding: 2rem;
                         gap: 0;
                         transition: right 0.3s;
-                        box-shadow: -4px 0 20px rgba(0, 0, 0, 0.3);
+                        box-shadow: -4px 0 30px rgba(0, 0, 0, 0.5);
                         overflow-y: auto;
+                        border-left: 1px solid rgba(0, 212, 255, 0.15);
                     }
 
                     .navbar-menu.active {
@@ -360,6 +398,8 @@ function Navbar() {
                         margin-left: 20px;
                         box-shadow: none;
                         border-left: 2px solid #00d4ff;
+                        background: rgba(0, 212, 255, 0.05);
+                        backdrop-filter: none;
                     }
                 }
             `}</style>

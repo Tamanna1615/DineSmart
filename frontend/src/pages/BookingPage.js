@@ -1,29 +1,67 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { useNavigate } from 'react-router-dom';
 import { FaCalendarAlt, FaClock, FaUsers, FaChair, FaGift, FaTag, FaCheckCircle } from 'react-icons/fa';
 
+// ─── Pricing constants — MUST match backend/pricing.py exactly ───────────────
+const TABLE_PRICES    = { intimate: 500, small: 800, family: 1200, large: 2000, banquet: 4000 };
+const TABLE_CAPACITY  = { intimate: 2, small: 4, family: 6, large: 10, banquet: 20 };
+const SEATING_PREMIUM = { indoor: 0, outdoor: 50, window: 100, private: 150 };
+const OCCASION_COST   = { none: 0, birthday: 500, anniversary: 700, corporate: 1000 };
+const PROMO_CODES     = { FIRST10: 0.10, BULK20: 0.20, VIP25: 0.25 };
+
+/** Mirror the backend calc_reservation_cost() — flat per-table, no per-person multiplier. */
+function calcCost({ table_type, party_size, table_quantity, seating_preference, occasion_type, discount_code }) {
+    const tt   = (table_type || 'small').toLowerCase();
+    const qty  = Math.max(1, parseInt(table_quantity) || 1);
+    const seat = (seating_preference || 'indoor').toLowerCase();
+    const occ  = (occasion_type || 'none').toLowerCase();
+    const code = (discount_code || '').toUpperCase().trim();
+
+    const base_unit  = TABLE_PRICES[tt] || 800;
+    const base_cost  = base_unit * qty;
+    const extras     = ((SEATING_PREMIUM[seat] || 0) + (OCCASION_COST[occ] || 0)) * qty;
+
+    let bulk_discount = 0;
+    if (qty >= 3)      bulk_discount = base_cost * 0.15;
+    else if (qty >= 2) bulk_discount = base_cost * 0.10;
+
+    let promo_discount = 0;
+    if (code && PROMO_CODES[code] !== undefined) {
+        promo_discount = (base_cost - bulk_discount) * PROMO_CODES[code];
+    }
+
+    const total = Math.round(base_cost - bulk_discount - promo_discount + extras);
+    return { base_cost, extras, bulk_discount, promo_discount, total };
+}
+
+/** "From ₹X" label = flat table price (no extras). */
+function fromPrice(tableType) {
+    const price = TABLE_PRICES[(tableType || 'small').toLowerCase()] || 800;
+    return `From ₹${price.toLocaleString('en-IN')}`;
+}
+
 const TABLE_TYPES = [
-    { value: 'intimate', label: 'Intimate (2 guests)', icon: '🕯️', capacity: '1-2', price: 'From ₹400' },
-    { value: 'small', label: 'Small (4 guests)', icon: '🍽️', capacity: '2-4', price: 'From ₹700' },
-    { value: 'family', label: 'Family (6 guests)', icon: '👨‍👩‍👧‍👦', capacity: '4-6', price: 'From ₹1100' },
-    { value: 'large', label: 'Large (10 guests)', icon: '🎉', capacity: '6-10', price: 'From ₹1800' },
-    { value: 'banquet', label: 'Banquet (20+ guests)', icon: '🏛️', capacity: '10-20+', price: 'From ₹3300' },
+    { value: 'intimate', label: 'Intimate',  icon: '🕯️', capacity: 'Up to 2 guests' },
+    { value: 'small',    label: 'Small',     icon: '🍽️', capacity: 'Up to 4 guests' },
+    { value: 'family',   label: 'Family',    icon: '👨‍👩‍👧‍👦', capacity: 'Up to 6 guests' },
+    { value: 'large',    label: 'Large',     icon: '🎉', capacity: 'Up to 10 guests' },
+    { value: 'banquet',  label: 'Banquet',   icon: '🏛️', capacity: 'Up to 20 guests' },
 ];
 
 const SEATING_OPTIONS = [
-    { value: 'indoor', label: 'Indoor', icon: '🏠' },
-    { value: 'outdoor', label: 'Outdoor', icon: '🌿', extra: '+₹50' },
-    { value: 'window', label: 'Window View', icon: '🪟', extra: '+₹100' },
-    { value: 'private', label: 'Private Room', icon: '🔒', extra: '+₹150' },
+    { value: 'indoor',   label: 'Indoor',       icon: '🏠' },
+    { value: 'outdoor',  label: 'Outdoor',      icon: '🌿', extra: '+₹50' },
+    { value: 'window',   label: 'Window View',  icon: '🪟', extra: '+₹100' },
+    { value: 'private',  label: 'Private Room', icon: '🔒', extra: '+₹150' },
 ];
 
 const OCCASION_OPTIONS = [
-    { value: 'none', label: 'No Occasion', icon: '🍴' },
-    { value: 'birthday', label: 'Birthday', icon: '🎂', extra: '+₹500' },
+    { value: 'none',        label: 'No Occasion', icon: '🍴' },
+    { value: 'birthday',    label: 'Birthday',    icon: '🎂', extra: '+₹500' },
     { value: 'anniversary', label: 'Anniversary', icon: '💍', extra: '+₹700' },
-    { value: 'corporate', label: 'Corporate', icon: '💼', extra: '+₹1000' },
+    { value: 'corporate',   label: 'Corporate',   icon: '💼', extra: '+₹1000' },
 ];
 
 function BookingPage() {
@@ -43,13 +81,18 @@ function BookingPage() {
     });
 
     const [availability, setAvailability] = useState(null);
-    const [quote, setQuote] = useState(null);
     const [loading, setLoading] = useState(false);
     const [checkingAvail, setCheckingAvail] = useState(false);
     const [success, setSuccess] = useState(null);
     const [error, setError] = useState('');
 
     const today = new Date().toISOString().split('T')[0];
+
+    // Live cost — recalculates on every form change, no network call needed
+    const liveCost = useMemo(() => calcCost(form), [form]);
+    const promoCodeUpper = (form.discount_code || '').toUpperCase().trim();
+    const promoValid = promoCodeUpper && PROMO_CODES[promoCodeUpper] !== undefined;
+    const promoInvalid = promoCodeUpper && !promoValid;
 
     useEffect(() => {
         if (success) {
@@ -64,7 +107,6 @@ function BookingPage() {
         const { name, value } = e.target;
         setForm(prev => ({ ...prev, [name]: value }));
         setAvailability(null);
-        setQuote(null);
     };
 
     const checkAvailability = async () => {
@@ -83,26 +125,6 @@ function BookingPage() {
             setError('Could not check availability. Please try again.');
         } finally {
             setCheckingAvail(false);
-        }
-    };
-
-    const getQuote = async () => {
-        setLoading(true);
-        setError('');
-        try {
-            const res = await axios.post('/api/reservations/quote', {
-                table_type: form.table_type,
-                party_size: parseInt(form.party_size),
-                table_quantity: parseInt(form.table_quantity),
-                seating_preference: form.seating_preference,
-                occasion_type: form.occasion_type,
-                discount_code: form.discount_code || null,
-            });
-            setQuote(res.data);
-        } catch (err) {
-            setError(err.response?.data?.error || 'Could not get quote.');
-        } finally {
-            setLoading(false);
         }
     };
 
@@ -159,7 +181,7 @@ function BookingPage() {
         <div className="booking-page page-content">
             <div className="menu-header">
                 <h1 className="menu-title"><FaCalendarAlt style={{ marginRight: '0.5rem' }} />Reserve a Table</h1>
-                <p className="menu-subtitle">Secure your perfect dining experience at DineSmartAI</p>
+                <p className="menu-subtitle">Secure your perfect dining experience at FeastMind</p>
             </div>
 
             {error && <div className="booking-error">{error}</div>}
@@ -178,7 +200,7 @@ function BookingPage() {
                                 <div className="table-icon">{t.icon}</div>
                                 <div className="table-label">{t.label}</div>
                                 <div className="table-capacity">👥 {t.capacity}</div>
-                                <div className="table-price">{t.price}</div>
+                                <div className="table-price">{fromPrice(t.value)}</div>
                             </div>
                         ))}
                     </div>
@@ -215,11 +237,17 @@ function BookingPage() {
                                 name="party_size"
                                 value={form.party_size}
                                 min="1"
-                                max="50"
+                                max={TABLE_CAPACITY[form.table_type] * parseInt(form.table_quantity || 1)}
                                 onChange={handleChange}
                                 className="form-control"
                                 required
                             />
+                            <span className="field-hint">
+                                Max {TABLE_CAPACITY[form.table_type] * parseInt(form.table_quantity || 1)} for {form.table_quantity} × {form.table_type} table
+                            </span>
+                            {parseInt(form.party_size) > TABLE_CAPACITY[form.table_type] * parseInt(form.table_quantity || 1) && (
+                                <span className="field-warn">⚠ Exceeds table capacity</span>
+                            )}
                         </div>
                         <div className="booking-field">
                             <label><FaChair /> No. of Tables</label>
@@ -312,20 +340,24 @@ function BookingPage() {
 
                 {/* Quote & Submit */}
                 <div className="booking-actions">
-                    <button type="button" className="btn btn-secondary" onClick={getQuote} disabled={loading}>
-                        {loading ? 'Calculating...' : '💰 Get Price Quote'}
-                    </button>
-                    {quote && (
-                        <div className="quote-panel glass-panel">
-                            <h4>Price Breakdown</h4>
-                            <div className="quote-row"><span>Table Cost</span><span>₹{quote.base_cost}</span></div>
-                            <div className="quote-row"><span>Extras (Seating + Occasion)</span><span>₹{quote.extras_cost}</span></div>
-                            {quote.bulk_discount > 0 && <div className="quote-row discount"><span>Bulk Discount</span><span>-₹{quote.bulk_discount}</span></div>}
-                            {quote.promo_discount > 0 && <div className="quote-row discount"><span>Promo Discount</span><span>-₹{quote.promo_discount}</span></div>}
-                            <div className="quote-row total"><span>Total</span><span>₹{quote.total_quote}</span></div>
-                        </div>
-                    )}
-                    <button type="submit" className="btn btn-primary" disabled={loading}>
+                    {/* Live cost breakdown — always visible, updates instantly */}
+                    <div className="quote-panel glass-panel">
+                        <h4>💰 Price Breakdown</h4>
+                        <div className="quote-row"><span>Table Cost ({form.table_quantity}× {form.table_type}, {form.party_size} guests)</span><span>₹{liveCost.base_cost.toLocaleString('en-IN')}</span></div>
+                        <div className="quote-row"><span>Extras (seating + occasion)</span><span>₹{liveCost.extras.toLocaleString('en-IN')}</span></div>
+                        {liveCost.bulk_discount > 0 && (
+                            <div className="quote-row discount"><span>Bulk Discount ({parseInt(form.table_quantity) >= 3 ? '15%' : '10%'})</span><span>−₹{liveCost.bulk_discount.toLocaleString('en-IN')}</span></div>
+                        )}
+                        {promoValid && liveCost.promo_discount > 0 && (
+                            <div className="quote-row discount"><span>Promo ({promoCodeUpper})</span><span>−₹{liveCost.promo_discount.toLocaleString('en-IN')}</span></div>
+                        )}
+                        {promoInvalid && (
+                            <div className="quote-row promo-err"><span>⚠ Invalid promo code</span></div>
+                        )}
+                        <div className="quote-row total"><span>Total Estimate</span><span>₹{liveCost.total.toLocaleString('en-IN')}</span></div>
+                        <p className="quote-note">Final amount confirmed after booking.</p>
+                    </div>
+                    <button type="submit" className="btn btn-primary" disabled={loading || promoInvalid || parseInt(form.party_size) > TABLE_CAPACITY[form.table_type] * parseInt(form.table_quantity || 1)}>
                         {loading ? 'Booking...' : '✅ Confirm Reservation'}
                     </button>
                 </div>
@@ -365,6 +397,10 @@ function BookingPage() {
                 .quote-row { display: flex; justify-content: space-between; padding: 0.5rem 0; border-bottom: 1px solid rgba(255,255,255,0.05); color: var(--text-secondary); }
                 .quote-row.discount span:last-child { color: var(--neon-green); }
                 .quote-row.total { font-weight: 700; font-size: 1.1rem; color: var(--text-primary); border-bottom: none; margin-top: 0.5rem; }
+                .quote-row.promo-err span { color: var(--neon-pink); font-size: 0.85rem; }
+                .quote-note { font-size: 0.78rem; color: var(--text-muted); margin-top: 0.75rem; text-align: center; }
+                .field-hint { font-size: 0.75rem; color: var(--text-muted); margin-top: 0.2rem; }
+                .field-warn { font-size: 0.78rem; color: var(--neon-pink); margin-top: 0.2rem; font-weight: 600; }
                 .booking-error { background: rgba(255,59,127,0.1); border: 1px solid var(--neon-pink); color: var(--neon-pink); padding: 1rem 1.5rem; border-radius: 12px; margin-bottom: 1.5rem; }
                 .booking-success { max-width: 500px; margin: 4rem auto; padding: 3rem; text-align: center; border-radius: 20px; }
                 .success-icon { font-size: 4rem; color: var(--neon-green); margin-bottom: 1.5rem; filter: drop-shadow(0 0 20px var(--neon-green)); }

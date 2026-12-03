@@ -39,7 +39,7 @@ function SignupPage() {
             <div className="auth-card glass-panel">
                 <div className="auth-logo">
                     <span style={{ fontSize: '2.5rem' }}>🍽️</span>
-                    <h1 className="auth-brand">DineSmartAI</h1>
+                    <h1 className="auth-brand">FeastMind</h1>
                     <p className="auth-tagline">Join the AI-Powered Dining Experience</p>
                 </div>
 

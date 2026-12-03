@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { Link } from 'react-router-dom';
-import { FaHistory, FaShoppingBag } from 'react-icons/fa';
+import { FaHistory } from 'react-icons/fa';
 
 function OrderHistoryPage() {
     const [orders, setOrders] = useState([]);

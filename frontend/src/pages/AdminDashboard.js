@@ -2,14 +2,15 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
+import AdminAnalytics from './AdminAnalytics';
 
 axios.defaults.withCredentials = true;
 
-const TABS = ['Add Dish', 'Manage Menu', 'Reservations'];
+const TABS = ['Analytics', 'Add Dish', 'Manage Menu', 'Reservations'];
 
 function AdminDashboard() {
-    const { currentUser, refreshAuthStatus } = useAuth();
-    const [activeTab, setActiveTab] = useState('Add Dish');
+    const { refreshAuthStatus } = useAuth();
+    const [activeTab, setActiveTab] = useState('Analytics');
     const [menuItems, setMenuItems] = useState([]);
     const [reservations, setReservations] = useState([]);
     const [resFilter, setResFilter] = useState('all');
@@ -37,7 +38,7 @@ function AdminDashboard() {
         try {
             const params = resFilter !== 'all' ? { status: resFilter } : {};
             const res = await axios.get('/api/admin/reservations', { params });
-            setReservations(res.data.reservations || []);
+            setReservations(res.data.reservations || res.data || []);
         } catch (e) { console.error('Failed to fetch reservations', e); }
         finally { setLoadingRes(false); }
     }, [resFilter]);
@@ -112,6 +113,7 @@ function AdminDashboard() {
                         className={`admin-tab ${activeTab === tab ? 'active' : ''}`}
                         onClick={() => setActiveTab(tab)}
                     >
+                        {tab === 'Analytics' && '📊 '}
                         {tab === 'Add Dish' && '➕ '}
                         {tab === 'Manage Menu' && '🍽️ '}
                         {tab === 'Reservations' && '📅 '}
@@ -119,6 +121,11 @@ function AdminDashboard() {
                     </button>
                 ))}
             </div>
+
+            {/* ── ANALYTICS TAB ── */}
+            {activeTab === 'Analytics' && (
+                <AdminAnalytics />
+            )}
 
             {/* ── ADD DISH TAB ── */}
             {activeTab === 'Add Dish' && (

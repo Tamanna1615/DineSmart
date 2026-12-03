@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
-import { FaPlus, FaCheck, FaFilter, FaSearch, FaLeaf, FaDrumstickBite, FaUtensils, FaFire, FaStar, FaWineGlass, FaHeart } from 'react-icons/fa';
+import { FaPlus, FaCheck, FaFilter, FaSearch, FaLeaf, FaDrumstickBite, FaUtensils } from 'react-icons/fa';
 import CookingTipsModal from '../components/modals/CookingTipsModal';
 import RatingModal from '../components/modals/RatingModal';
 import DrinkPairingModal from '../components/modals/DrinkPairingModal';
@@ -140,19 +140,36 @@ function MenuPage() {
             return;
         }
 
+        // Optimistic UI update
+        const strId = String(itemId);
+        const wasFav = favorites.has(strId);
+        setFavorites(prev => {
+            const newSet = new Set(prev);
+            if (wasFav) newSet.delete(strId);
+            else newSet.add(strId);
+            return newSet;
+        });
+
         try {
-            const response = await axios.post('/api/favorites/toggle', { item_id: String(itemId) });
+            const response = await axios.post('/api/favorites/toggle', { item_id: strId });
+            // Sync with server response
             setFavorites(prev => {
                 const newSet = new Set(prev);
-                if (response.data.is_favorite) {
-                    newSet.add(String(itemId));
-                } else {
-                    newSet.delete(String(itemId));
-                }
+                if (response.data.is_favorite) newSet.add(strId);
+                else newSet.delete(strId);
                 return newSet;
             });
+            showNotification(response.data.is_favorite ? '❤️ Added to favorites!' : '💔 Removed from favorites.');
         } catch (error) {
+            // Revert optimistic update on failure
+            setFavorites(prev => {
+                const newSet = new Set(prev);
+                if (wasFav) newSet.add(strId);
+                else newSet.delete(strId);
+                return newSet;
+            });
             console.error('Error toggling favorite:', error);
+            showNotification('Failed to update favorites. Please try again.');
         }
     };
 
@@ -219,6 +236,7 @@ function MenuPage() {
             )}
 
             <div className="filters-section">
+                {/* Search */}
                 <div className="search-bar">
                     <FaSearch className="search-icon" />
                     <input
@@ -230,40 +248,45 @@ function MenuPage() {
                     />
                 </div>
 
+                {/* Category chips */}
+                <div className="filter-group" style={{ width: '100%' }}>
+                    <label className="filter-label"><FaFilter /> Category</label>
+                    <div className="category-chips">
+                        {categories.map(category => (
+                            <button
+                                key={category}
+                                className={`category-chip ${selectedCategory === category ? 'active' : ''}`}
+                                onClick={() => setSelectedCategory(category)}
+                                type="button"
+                            >
+                                {category}
+                            </button>
+                        ))}
+                    </div>
+                </div>
+
                 <div className="filter-controls">
+                    {/* Diet filter chips */}
                     <div className="filter-group">
-                        <label className="filter-label">
-                            <FaFilter /> Category
-                        </label>
-                        <select
-                            value={selectedCategory}
-                            onChange={(e) => setSelectedCategory(e.target.value)}
-                            className="filter-select"
-                        >
-                            {categories.map(category => (
-                                <option key={category} value={category}>{category}</option>
-                            ))}
-                        </select>
-                    </div>
-
-                    <div className="filter-group">
-                        <label className="filter-label">
-                            <FaLeaf /> Diet
-                        </label>
-                        <select
-                            value={dietFilter}
-                            onChange={(e) => setDietFilter(e.target.value)}
-                            className="filter-select"
-                        >
+                        <label className="filter-label"><FaLeaf /> Diet</label>
+                        <div className="category-chips">
                             {diets.map(diet => (
-                                <option key={diet} value={diet}>{diet}</option>
+                                <button
+                                    key={diet}
+                                    className={`category-chip ${dietFilter === diet ? 'active' : ''}`}
+                                    onClick={() => setDietFilter(diet)}
+                                    type="button"
+                                >
+                                    {diet}
+                                </button>
                             ))}
-                        </select>
+                        </div>
                     </div>
 
+                    {/* Price range */}
                     <div className="filter-group price-filter">
                         <label className="filter-label">
-                            Price Range: ₹0 - ₹{maxPrice}
+                            Price Range: ₹0 – ₹{maxPrice}
                         </label>
                         <input
                             type="range"

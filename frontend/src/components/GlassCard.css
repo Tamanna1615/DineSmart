@@ -1,0 +1,11 @@
+/* GlassCard.css */
+.glass-card {
+  background: var(--glass-bg);
+  border-radius: var(--radius);
+  border: 1px solid var(--glass-border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--elevation2);
+  padding: 1.5rem;
+  overflow: hidden;
+}
